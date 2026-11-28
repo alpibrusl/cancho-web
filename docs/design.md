@@ -730,3 +730,57 @@ comes early. §11.6 had guessed this ("would show") and §11.9 had measured only
   the wrong field read, `no_auth` ignored, the default order shifted, the document without alternatives or without the default, the operation
   index off by one) are each caught by a test or by the test run hanging, which the script counts as caught (a broken chain is a loop that does not end).
 * **Not done:** the other record kinds are still scanned (`respond`, `body`, notes); `guard` and `dispatch` do not read them.
+
+## 13. An API whose shapes are not this layer's: its error form, and a streamed answer
+
+Status: **a design, written before the code** (2026-11-28). Marks as elsewhere; a sentence that turns out false is corrected here, in place.
+
+### 13.1 What is asked for
+
+`cancho-gpu` serves language models over the APIs their clients already speak: OpenAI's chat completions (`/v1/chat/completions`,
+`/v1/models`) and the `/api/generate` that `cancho-code`'s agent sends. Today it does so with two servers written by hand on
+`tcp_listen`, one a model, with every route, refusal and key check written twice (`cancho-gpu/docs/one-server.md`). One front written
+with this layer would declare the routes once and hold the key with `web.guard`; two things stop it **[read]**:
+
+1. **The layer's own refusals are `application/problem+json`** (`answer_problem_with`: the 404 of no route, the 422 of parameters, and
+   `unauthorized` and `forbidden`; the 405 is `{"error":"method not allowed"}`). An OpenAI client reads `{"error": {"message": ...}}` and
+   `cancho-code`'s agent `{"error": "..."}`; neither reads a problem document. `respond_error` (§8) only *documents* an `Error`
+   component; nothing the layer answers is in that shape.
+2. **A streamed answer cannot be declared** (§10): `respond` writes `application/json` with a schema. OpenAI's `stream: true` is
+   `text/event-stream`. `http.server` can stream on a socket server (`cancho/docs/http-server.md` section 14, built); the layer can say
+   nothing about it.
+
+### 13.2 The design
+
+* **An error form is data**, like the tokens of §11: `error_form(heap, api, op, content_type, template)` declares the body of every
+  refusal the layer writes for `op` (`op` -1: the API's default, for the 404 of a path that names no operation and the 405), with one
+  `$` where the message goes, written as the inside of a JSON string. OpenAI's: `{"error":{"message":"$","type":"invalid_request_error","param":null,"code":null}}`;
+  `/api/generate`'s: `{"error":"$"}`. Without one, the layer answers as it does now, byte for byte (the users documents and suites are
+  the check). The message is the problem's `detail` ("no such route", "send Authorization: Bearer <token>", ...); for a 422 it is the
+  errors as one sentence, `/query/limit: must be at most 100; /header/x: is required`, since a form has one place for a message. No
+  callback: the template is text, and the layer does the escaping, so an application cannot write an unescaped message into a body.
+* **The refusals read the form of their operation.** `dispatch` knows the operation (or the path, for a 405); `guard` takes the
+  operation already. `unauthorized` and `forbidden` keep their signatures and answers (an application that calls them directly is
+  unchanged); `guard` calls versions that read the form.
+* **A streamed response is declared**: `respond_stream(heap, api, op, status, description, media_type, node)` writes
+  `content: {<media_type>: {schema: <node>}}`, where `node` is one event's schema (-1: none). Nothing about the stream is checked at run
+  time: the layer has no hand in the bytes `http.server`'s `stream` sends, and saying otherwise in the document would be a claim. Two
+  helpers frame what the application sends, so that no application writes the chunked framing by hand: `stream_head(heap, out, status,
+  media_type, keep)` (the head, `Transfer-Encoding: chunked`) and `chunk(heap, out, bytes)` (`<hex length>\r\n<bytes>\r\n`; an empty
+  `bytes` is the last chunk).
+
+### 13.3 Held to (fixed before the code)
+
+* **Nothing changes without a form**: the 22 unit tests unchanged, the served documents of `users`, `users_pg` and `guarded` byte for byte.
+* **Unit tests** in `tests/web_test.cho`: each refusal (404, 405, 422 with one and with several errors, 401 without and with a bad token,
+  403) with the default form, with an operation's own form, and with none; a message with a quote, a backslash and a newline is escaped;
+  the document of an operation with `respond_stream` (with a node and without), derived by hand; `chunk` of 0, 1 and 4,096 bytes and the
+  last chunk; `stream_head` with and without keep-alive.
+* **Mutants** of the new code, each caught: the form ignored, the default used where the operation has one, the message not escaped, the
+  `$` not replaced, the 422 sentence cut after its first error, the chunk length in decimal, the last chunk missing its blank line.
+* **A service that uses both**: `cancho-gpu`'s front (its own repository, its own tests), which is what the design is for.
+
+### 13.4 Not in it
+
+Checking a stream's events against their schema; a streamed *request* body (§10); a 405 in an operation's form (a 405 names a path,
+not an operation, so it has the API's default).
