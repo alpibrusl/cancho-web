@@ -63,6 +63,8 @@ pub res struct Api {
 //   words:     9, op, kind (0 summary, 1 description), text_off, text_len, 0, 0, 0
 //   note:      10, op, name_off, name_len, text_off, text_len, 0, 0      (a parameter's description)
 //   about:     11, kind (0 summary, 1 description), text_off, text_len, 0, 0, 0, 0
+//   form:      12, op (-1: the API's default), type_off, type_len, template_off, template_len, 0, 0      (§13)
+//   stream:    13, op, status, text_off, text_len, node (one event's schema, or -1), type_off, type_len  (§13)
 // A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text.
 fn rec_width() -> [] int {
     return 8;
@@ -110,6 +112,14 @@ fn tag_note() -> [] int {
 
 fn tag_about() -> [] int {
     return 11;
+}
+
+fn tag_form() -> [] int {
+    return 12;
+}
+
+fn tag_stream() -> [] int {
+    return 13;
 }
 
 pub fn empty[&h](heap: &!h Heap) -> [heap] Api {
@@ -558,6 +568,155 @@ pub fn respond_error[&h, &d](heap: &!h Heap, a: Api, op: int, status: int, descr
     return response(heap, a, op, status, description, 0 - 3);
 }
 
+// A streamed response (`docs/design.md` §13): `content` of `media_type` (`text/event-stream`, `application/x-ndjson`, ...) with `node`
+// the schema of one event (-1: none). It is what the document says; the bytes are the application's, sent with `http.server`'s
+// `stream` after `stream_head`, each framed by `chunk`. Nothing checks an event against `node`.
+pub fn respond_stream[&h, &d, &t](heap: &!h Heap, a: Api, op: int, status: int, description: &d [byte], media_type: &t [byte], node: int) -> [heap] Api {
+    let Api { router, recs, text, ops, index } = a;
+    let (t1, at) = text_add(heap, text, description);
+    let (t2, mt) = text_add(heap, t1, media_type);
+    let rc = put_rec(heap, recs, tag_stream(), op, status, at, len(description), node, mt, len(media_type));
+    return Api { router: router, recs: rc, text: t2, ops: ops, index: index };
+}
+
+// The body of every refusal the layer writes for `op` (-1: for any operation without its own, and for the 404 and 405 of a request
+// that names none), for an API whose errors are not `application/problem+json` (`docs/design.md` §13): `template` with one `$` where
+// the message goes, as the inside of a JSON string (the layer escapes it), sent as `content_type`. A template without a `$` traps: it
+// would say nothing of why.
+pub fn error_form[&h, &c, &t](heap: &!h Heap, a: Api, op: int, content_type: &c [byte], template: &t [byte]) -> [heap] Api {
+    if dollar_of(template) < 0 {
+        trap();
+    }
+    let Api { router, recs, text, ops, index } = a;
+    let (t1, ct) = text_add(heap, text, content_type);
+    let (t2, tt) = text_add(heap, t1, template);
+    let rc = put_rec(heap, recs, tag_form(), op, ct, len(content_type), tt, len(template), 0, 0);
+    return Api { router: router, recs: rc, text: t2, ops: ops, index: index };
+}
+
+fn dollar_of[&t](template: &t [byte]) -> [] int {
+    var i = 0;
+    while i < len(template) {
+        if int_of(template[i]) == 36 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// The form record for `op`: its own, else the API's default, else -1.
+fn form_of[&a](api: &a Api, op: int) -> [] int {
+    var dflt = 0 - 1;
+    var i = 0;
+    while i < vec.size(api.recs) {
+        if rec(api, i, 0) == tag_form() {
+            if rec(api, i, 1) == op && op >= 0 {
+                return i;
+            }
+            if rec(api, i, 1) == 0 - 1 && dflt < 0 {
+                dflt = i;
+            }
+        }
+        i = i + rec_width();
+    }
+    return dflt;
+}
+
+// A refusal of `op` (-1: none): in its form when the API declares one, else the problem document of `title` and `detail`.
+fn answer_refusal[&h, &a, &t, &d, &x](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, status: int, title: &t [byte], detail: &d [byte], keep: bool, extra: &x [byte]) -> [heap] buffer.Buffer {
+    let f = form_of(api, op);
+    if f < 0 {
+        return answer_problem_with(heap, out, status, title, detail, keep, extra);
+    }
+    let template = text_of(api, rec(api, f, 4), rec(api, f, 5));
+    let d = dollar_of(template);
+    var w = json.writer(heap, 64 + len(detail));
+    w = json.put_string(heap, w, detail);
+    let quoted = json.finish(w);
+    var body = buffer.append(heap, buffer.empty(heap, len(template) + 64 + len(detail)), template[0..d]);
+    borrow quoted as &qb in {
+        let q = buffer.bytes(qb);
+        body = buffer.append(heap, body, q[1..len(q) - 1]);
+    }
+    buffer.drop(heap, quoted);
+    body = buffer.append(heap, body, template[d + 1..len(template)]);
+    var answer = out;
+    borrow body as &bb in {
+        answer = http.respond_head_with(heap, answer, status, text_of(api, rec(api, f, 2), rec(api, f, 3)), len(buffer.bytes(bb)), keep, extra);
+        answer = buffer.append(heap, answer, buffer.bytes(bb));
+    }
+    buffer.drop(heap, body);
+    return answer;
+}
+
+// The head of a streamed answer: the status, `media_type`, `Transfer-Encoding: chunked` and whether the connection stays open. Each
+// event is then a `chunk`, and an empty `chunk` ends the answer. Traps on a status that is not three digits or a media type with a
+// line break, as `http.respond_head` does.
+pub fn stream_head[&h, &t](heap: &!h Heap, out: buffer.Buffer, status: int, media_type: &t [byte], keep: bool) -> [heap] buffer.Buffer {
+    if status < 100 || status > 999 {
+        trap();
+    }
+    var i = 0;
+    while i < len(media_type) {
+        let c = int_of(media_type[i]);
+        if c == 13 || c == 10 || c == 0 {
+            trap();
+        }
+        i = i + 1;
+    }
+    var b = buffer.append(heap, out, "HTTP/1.1 ");
+    b = buffer.push_nat(heap, b, status);
+    b = buffer.push(heap, b, byte_of(32));
+    b = buffer.append(heap, b, http.reason(status));
+    b = buffer.append(heap, b, "\r\nContent-Type: ");
+    b = buffer.append(heap, b, media_type);
+    b = buffer.append(heap, b, "\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n");
+    if keep {
+        b = buffer.append(heap, b, "Connection: keep-alive\r\n\r\n");
+    } else {
+        b = buffer.append(heap, b, "Connection: close\r\n\r\n");
+    }
+    return b;
+}
+
+// `bytes` as one chunk of a chunked answer: its length in hexadecimal, a line break, the bytes, a line break. No bytes is the last
+// chunk, `0` and the blank line that ends the answer.
+pub fn chunk[&h, &b](heap: &!h Heap, out: buffer.Buffer, bytes: &b [byte]) -> [heap] buffer.Buffer {
+    var digits = buffer.empty(heap, 16);
+    var n = len(bytes);
+    if n == 0 {
+        digits = buffer.append(heap, digits, "0");
+    }
+    var rev = buffer.empty(heap, 16);
+    while n > 0 {
+        let d = n % 16;
+        if d < 10 {
+            rev = buffer.push(heap, rev, byte_of(48 + d));
+        } else {
+            rev = buffer.push(heap, rev, byte_of(87 + d));
+        }
+        n = n / 16;
+    }
+    borrow rev as &rb in {
+        let r = buffer.bytes(rb);
+        var k = len(r);
+        while k > 0 {
+            digits = buffer.push(heap, digits, r[k - 1]);
+            k = k - 1;
+        }
+    }
+    buffer.drop(heap, rev);
+    var b = out;
+    borrow digits as &db in {
+        b = buffer.append(heap, b, buffer.bytes(db));
+    }
+    buffer.drop(heap, digits);
+    b = buffer.append(heap, b, "\r\n");
+    b = buffer.append(heap, b, bytes);
+    return buffer.append(heap, b, "\r\n");
+}
+
 // A header, a string, on the latest response declared for `op` (a `Location`).
 pub fn response_header[&h, &n](heap: &!h Heap, a: Api, op: int, name: &n [byte]) -> [heap] Api {
     let Api { router, recs, text, ops, index } = a;
@@ -969,7 +1128,7 @@ fn put_segment[&h, &n](heap: &!h Heap, out: buffer.Buffer, name: &n [byte]) -> [
 
 // One entry of a 422's `errors`, appended to `eb`: where the parameter is (`/query/limit`,
 // `/path/id`, `/header/Idempotency-Key`), the code a client switches on, and the sentence.
-fn put_error[&h, &n](heap: &!h Heap, eb: buffer.Buffer, first: bool, place: int, name: &n [byte], code: int) -> [heap] buffer.Buffer {
+fn put_error[&h, &n](heap: &!h Heap, eb: buffer.Buffer, first: bool, place: int, name: &n [byte], code: int, plain: bool) -> [heap] buffer.Buffer {
     var ptr = buffer.empty(heap, 48);
     if place == 0 {
         ptr = buffer.append(heap, ptr, "/path/");
@@ -979,6 +1138,19 @@ fn put_error[&h, &n](heap: &!h Heap, eb: buffer.Buffer, first: bool, place: int,
         ptr = buffer.append(heap, ptr, "/header/");
     }
     ptr = put_segment(heap, ptr, name);
+    if plain {
+        // the sentence of an error form (§13): `/query/limit: must be at most 100`, the errors joined by `; `
+        var p = eb;
+        if !first {
+            p = buffer.append(heap, p, "; ");
+        }
+        borrow ptr as &pb in {
+            p = buffer.append(heap, p, buffer.bytes(pb));
+        }
+        buffer.drop(heap, ptr);
+        p = buffer.append(heap, p, ": ");
+        return buffer.append(heap, p, code_message_of(code));
+    }
     var w = json.writer(heap, 128);
     w = json.begin_object(heap, w);
     w = json.put_key(heap, w, "pointer");
@@ -1169,7 +1341,7 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
 
 // `judge` again, for a request already known to break its declaration: the same errors, and the first `most_reported()` of them written
 // into a new buffer as the entries of a 422's `errors`. Answers the buffer and the count.
-fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte]) -> [heap] (buffer.Buffer, int) {
+fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
     var b = buffer.empty(heap, 256);
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
@@ -1182,7 +1354,7 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
         let code = check_param(api, sc, i, operation, request, table, params, query, args, scratch, k);
         if code != 0 && errors < most_counted() {
             if errors < most_reported() {
-                b = put_error(heap, b, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code);
+                b = put_error(heap, b, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code, plain);
             }
             errors = errors + 1;
         }
@@ -1199,7 +1371,7 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
             at = 0 - 1;
         } else {
             if errors < most_reported() {
-                b = put_error(heap, b, errors == 0, 1, query[ua..ue], schema.err_unknown());
+                b = put_error(heap, b, errors == 0, 1, query[ua..ue], schema.err_unknown(), plain);
             }
             errors = errors + 1;
             at = resume;
@@ -1265,17 +1437,21 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
 pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], out: buffer.Buffer, keep: bool) -> [heap] (buffer.Buffer, int) {
     let id = route.find(api.router, http.method(request, table), http.path(request, table), params);
     if id == 0 - 1 {
-        return (answer_problem(heap, out, 404, "Not Found", "no such route", keep), answered());
+        return (answer_refusal(heap, api, 0 - 1, out, 404, "Not Found", "no such route", keep, ""), answered());
     }
     if id == 0 - 2 {
         var extra = buffer.append(heap, buffer.empty(heap, 48), "Allow: ");
         extra = route.allowed(heap, api.router, http.path(request, table), params, extra);
         extra = buffer.append(heap, extra, "\r\n");
-        let refusal = "{\"error\":\"method not allowed\"}";
         var answer = out;
         borrow extra as &eb in {
-            answer = http.respond_head_with(heap, answer, 405, "application/json", len(refusal), keep, buffer.bytes(eb));
-            answer = buffer.append(heap, answer, refusal);
+            if form_of(api, 0 - 1) >= 0 {
+                answer = answer_refusal(heap, api, 0 - 1, answer, 405, "Method Not Allowed", "method not allowed", keep, buffer.bytes(eb));
+            } else {
+                let refusal = "{\"error\":\"method not allowed\"}";
+                answer = http.respond_head_with(heap, answer, 405, "application/json", len(refusal), keep, buffer.bytes(eb));
+                answer = buffer.append(heap, answer, refusal);
+            }
         }
         buffer.drop(heap, extra);
         return (answer, answered());
@@ -1283,10 +1459,15 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
     if judge(api, sc, id, request, table, params, args, scratch) == 0 {
         return (out, id);
     }
-    let (eb, count) = explain(heap, api, sc, id, request, table, params, args, scratch);
+    let formed = form_of(api, id) >= 0;
+    let (eb, count) = explain(heap, api, sc, id, request, table, params, args, scratch, formed);
     var answer = out;
     borrow eb as &er in {
-        answer = answer_parameters(heap, answer, count, er, keep);
+        if formed {
+            answer = answer_refusal(heap, api, id, answer, 422, "Unprocessable Content", buffer.bytes(er), keep, "");
+        } else {
+            answer = answer_parameters(heap, answer, count, er, keep);
+        }
     }
     buffer.drop(heap, eb);
     return (answer, answered());
@@ -1597,6 +1778,26 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
     o = json.begin_object(heap, o);
     i = 0;
     while i < vec.size(api.recs) {
+        if rec(api, i, 0) == tag_stream() && rec(api, i, 1) == op {
+            var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
+            borrow status as &sb in {
+                o = json.put_key(heap, o, buffer.bytes(sb));
+            }
+            buffer.drop(heap, status);
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "description");
+            o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+            o = json.put_key(heap, o, "content");
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, text_of(api, rec(api, i, 6), rec(api, i, 7)));
+            o = json.begin_object(heap, o);
+            if rec(api, i, 5) >= 0 {
+                o = put_schema(heap, o, api, sc, rec(api, i, 5));
+            }
+            o = json.end_object(heap, o);
+            o = json.end_object(heap, o);
+            o = json.end_object(heap, o);
+        }
         if rec(api, i, 0) == tag_resp() && rec(api, i, 1) == op {
             var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
             borrow status as &sb in {
@@ -1909,6 +2110,14 @@ pub fn unauthorized[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool, invalid:
     return answer_problem_with(heap, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
 }
 
+// `unauthorized` in the form of `op` (§13), for `guard`.
+fn refuse_unauthorized[&h, &a](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, keep: bool, invalid: bool) -> [heap] buffer.Buffer {
+    if invalid {
+        return answer_refusal(heap, api, op, out, 401, "Unauthorized", "the bearer token is not valid", keep, "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+    }
+    return answer_refusal(heap, api, op, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
+}
+
 // 403: a known credential that does not open this operation.
 pub fn forbidden[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool) -> [heap] buffer.Buffer {
     return answer_problem_with(heap, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n");
@@ -1979,7 +2188,7 @@ pub fn guard[&h, &r, &k, &q, &t](heap: &!h Heap, api: &r Api, tokens: &k Tokens,
     }
     let secret = bearer(request, table);
     if len(secret) == 0 {
-        return (unauthorized(heap, out, keep, false), false);
+        return (refuse_unauthorized(heap, api, op, out, keep, false), false);
     }
     var matched = false;
     var allowed = false;
@@ -2002,9 +2211,9 @@ pub fn guard[&h, &r, &k, &q, &t](heap: &!h Heap, api: &r Api, tokens: &k Tokens,
         return (out, true);
     }
     if matched {
-        return (forbidden(heap, out, keep), false);
+        return (answer_refusal(heap, api, op, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n"), false);
     }
-    return (unauthorized(heap, out, keep, true), false);
+    return (refuse_unauthorized(heap, api, op, out, keep, true), false);
 }
 
 // One access-log line: `METHOD path status milliseconds` and a newline. `response` is what was answered (its status line is

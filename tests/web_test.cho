@@ -1084,3 +1084,218 @@ fn test_negative_and_text_defaults[&h](heap: &!h Heap) -> [heap] int {
     schema.drop(heap, s);
     return 0;
 }
+
+// ---------------------------------------------------------------------
+// §13: an error form, and a streamed answer
+// ---------------------------------------------------------------------
+
+// The whole answer, read: `status|content type|body`.
+fn read_answer[&h, &t](heap: &!h Heap, text: &t [byte]) -> [heap] buffer.Buffer {
+    let blank = index_of(text, "\r\n\r\n");
+    test.assert(blank > 0);
+    let at = index_of(text, "\r\nContent-Type: ");
+    test.assert(at > 0);
+    let rest = text[at + 16..len(text)];
+    let eol = index_of(rest, "\r\n");
+    var b = buffer.append(heap, buffer.empty(heap, 128), text[9..12]);
+    b = buffer.append(heap, b, "|");
+    b = buffer.append(heap, b, rest[0..eol]);
+    b = buffer.append(heap, b, "|");
+    return buffer.append(heap, b, text[blank + 4..len(text)]);
+}
+
+fn answers[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], want: &w [byte]) -> [heap] int {
+    let answer = whole(heap, api, sc, raw);
+    borrow answer as &ab in {
+        let got = read_answer(heap, buffer.bytes(ab));
+        borrow got as &g in {
+            test.assert(bytes.equal(buffer.bytes(g), want));
+        }
+        buffer.drop(heap, got);
+    }
+    buffer.drop(heap, answer);
+    return 0;
+}
+
+fn openai_form() -> [] &static [byte] {
+    return "{\"error\":{\"message\":\"$\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}";
+}
+
+// The API of the dispatch tests with OpenAI's form as its default and a form of its own for `/items` (operation 2).
+fn formed_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    let (api, s) = dispatch_api(heap);
+    var a = web.error_form(heap, api, 0 - 1, "application/json", openai_form());
+    a = web.error_form(heap, a, 2, "application/json; charset=utf-8", "{\"error\":\"$\"}");
+    return (a, s);
+}
+
+fn test_an_error_form_shapes_the_refusals_of_dispatch[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = formed_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            // No operation: the API's default.
+            answers(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", "404|application/json|{\"error\":{\"message\":\"no such route\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            answers(heap, ar, sr, "POST /items HTTP/1.0\r\n\r\n", "405|application/json|{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            let wrong = whole(heap, ar, sr, "DELETE /items/5 HTTP/1.0\r\n\r\n");
+            borrow wrong as &wb in {
+                test.assert(index_of(buffer.bytes(wb), "\r\nAllow: GET\r\n") > 0);
+            }
+            buffer.drop(heap, wrong);
+            // An operation with its own form: the errors as one sentence, in it.
+            answers(heap, ar, sr, "GET /items?limit=0 HTTP/1.0\r\n\r\n", "422|application/json; charset=utf-8|{\"error\":\"/query/limit: is below the minimum\"}");
+            answers(heap, ar, sr, "GET /items?limit=0&offset=2000&zz=1 HTTP/1.0\r\n\r\n", "422|application/json; charset=utf-8|{\"error\":\"/query/limit: is below the minimum; /query/offset: is above the maximum; /query/zz: is not a known field\"}");
+            // An operation without one: the default.
+            answers(heap, ar, sr, "GET /req HTTP/1.0\r\n\r\n", "422|application/json|{\"error\":{\"message\":\"/query/need: is required; /header/X-Trace: is required\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            // A message is escaped: a quote and a backslash in a key the request made up.
+            answers(heap, ar, sr, "GET /items?a\"b\\c=1 HTTP/1.0\r\n\r\n", "422|application/json; charset=utf-8|{\"error\":\"/query/a\\\"b\\\\c: is not a known field\"}");
+            // What passes is untouched by a form.
+            is(heap, ar, sr, "GET /items?limit=5 HTTP/1.0\r\n\r\n", 1, "2|5,1");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// An operation's own form and no default: a request that names no operation is still a problem document.
+fn test_a_form_of_one_operation_leaves_the_rest_as_they_were[&h](heap: &!h Heap) -> [heap] int {
+    let (api0, s) = dispatch_api(heap);
+    let api = web.error_form(heap, api0, 4, "application/json", "{\"error\":\"$\"}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            is(heap, ar, sr, "POST /items HTTP/1.0\r\n\r\n", 0, "405|{\"error\":\"method not allowed\"}");
+            refused(heap, ar, sr, "GET /items?limit=0 HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/query/limit\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}");
+            answers(heap, ar, sr, "GET /req?need=3 HTTP/1.0\r\n\r\n", "422|application/json|{\"error\":\"/header/X-Trace: is required\"}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// What `guard` answered: `pass`, or `status|WWW-Authenticate value|content type|body`.
+fn gate_formed[&h, &a, &k, &r](heap: &!h Heap, api: &a web.Api, tokens: &k web.Tokens, raw: &r [byte]) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    let params = box_slice(heap, 2 * web.most_params(api) + 2, 0);
+    var result = buffer.empty(heap, 64);
+    borrow mut table as &!tw in {
+        test.assert(http.parse(raw, contents(tw)) >= 0);
+        borrow mut params as &!pw in {
+            let op = web.find(api, http.method(raw, contents(tw)), http.path(raw, contents(tw)), contents(pw));
+            test.assert(op > 0);
+            let (answer, allowed) = web.guard(heap, api, tokens, raw, contents(tw), op, buffer.empty(heap, 64), false);
+            if allowed {
+                result = buffer.append(heap, result, "pass");
+            } else {
+                borrow answer as &ab in {
+                    let text = buffer.bytes(ab);
+                    let at = index_of(text, "\r\nWWW-Authenticate: ");
+                    test.assert(at > 0);
+                    let rest = text[at + 20..len(text)];
+                    let eol = index_of(rest, "\r\n");
+                    result = buffer.append(heap, result, rest[0..eol]);
+                    result = buffer.append(heap, result, "|");
+                    let read = read_answer(heap, text);
+                    borrow read as &rb in {
+                        result = buffer.append(heap, result, buffer.bytes(rb));
+                    }
+                    buffer.drop(heap, read);
+                }
+            }
+            buffer.drop(heap, answer);
+        }
+    }
+    unbox_slice(heap, params);
+    unbox_slice(heap, table);
+    return result;
+}
+
+fn gated_formed[&h, &a, &k, &r, &w](heap: &!h Heap, api: &a web.Api, tokens: &k web.Tokens, raw: &r [byte], want: &w [byte]) -> [heap] int {
+    let got = gate_formed(heap, api, tokens, raw);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), want));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+fn test_guard_answers_in_the_form_of_the_operation[&h](heap: &!h Heap) -> [heap] int {
+    var api = web.error_form(heap, guard_api(heap), 0 - 1, "application/json", openai_form());
+    // `/b` (operation 3) has a form of its own
+    api = web.error_form(heap, api, 3, "application/json", "{\"error\":\"$\"}");
+    let tokens = guard_tokens(heap);
+    borrow api as &ar in {
+        borrow tokens as &tr in {
+            gated_formed(heap, ar, tr, "GET /open HTTP/1.0\r\n\r\n", "pass");
+            gated_formed(heap, ar, tr, "GET /a HTTP/1.0\r\nAuthorization: Bearer AAA\r\n\r\n", "pass");
+            gated_formed(heap, ar, tr, "GET /a HTTP/1.0\r\n\r\n", "Bearer|401|application/json|{\"error\":{\"message\":\"send Authorization: Bearer <token>\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            gated_formed(heap, ar, tr, "GET /a HTTP/1.0\r\nAuthorization: Bearer ZZZ\r\n\r\n", "Bearer error=\"invalid_token\"|401|application/json|{\"error\":{\"message\":\"the bearer token is not valid\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            gated_formed(heap, ar, tr, "GET /a HTTP/1.0\r\nAuthorization: Bearer III\r\n\r\n", "Bearer error=\"insufficient_scope\"|403|application/json|{\"error\":{\"message\":\"this token may not call this operation\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
+            gated_formed(heap, ar, tr, "GET /b HTTP/1.0\r\n\r\n", "Bearer|401|application/json|{\"error\":\"send Authorization: Bearer <token>\"}");
+            gated_formed(heap, ar, tr, "GET /b HTTP/1.0\r\nAuthorization: Bearer RRR\r\n\r\n", "Bearer error=\"insufficient_scope\"|403|application/json|{\"error\":\"this token may not call this operation\"}");
+        }
+    }
+    web.tokens_drop(heap, tokens);
+    web.drop(heap, api);
+    return 0;
+}
+
+// A streamed response in the document: its media type, with one event's schema or none; a form changes nothing in the document.
+fn test_a_streamed_response_is_documented[&h](heap: &!h Heap) -> [heap] int {
+    let (s, flag) = schema.new_bool(heap, schema.empty(heap));
+    var api = web.empty(heap);
+    let (a1, events) = web.operation(heap, api, "GET", "/events", "events");
+    api = web.respond_stream(heap, a1, events, 200, "one event a line", "application/x-ndjson", flag);
+    let (a2, sse) = web.operation(heap, api, "POST", "/sse", "sse");
+    api = web.respond_stream(heap, a2, sse, 200, "events", "text/event-stream", 0 - 1);
+    api = web.respond(heap, api, sse, 201, "whole", flag);
+    api = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":\"$\"}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/events\":{\"get\":{\"operationId\":\"events\",\"responses\":{\"200\":{\"description\":\"one event a line\",\"content\":{\"application/x-ndjson\":{\"schema\":{\"type\":\"boolean\"}}}}}}},\"/sse\":{\"post\":{\"operationId\":\"sse\",\"responses\":{\"200\":{\"description\":\"events\",\"content\":{\"text/event-stream\":{}}},\"201\":{\"description\":\"whole\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn chunk_is[&h, &b, &w](heap: &!h Heap, bytes_in: &b [byte], want: &w [byte]) -> [heap] int {
+    let c = web.chunk(heap, buffer.empty(heap, 16), bytes_in);
+    borrow c as &cb in {
+        test.assert(bytes.equal(buffer.bytes(cb), want));
+    }
+    buffer.drop(heap, c);
+    return 0;
+}
+
+fn test_a_chunk_and_the_head_of_a_stream[&h](heap: &!h Heap) -> [heap] int {
+    chunk_is(heap, "", "0\r\n\r\n");
+    chunk_is(heap, "x", "1\r\nx\r\n");
+    chunk_is(heap, "data: {\"a\":1}\n\n", "f\r\ndata: {\"a\":1}\n\n\r\n");
+    let big = box_slice(heap, 4096, byte_of(97));
+    borrow big as &bb in {
+        let c = web.chunk(heap, buffer.empty(heap, 16), contents(bb));
+        borrow c as &cb in {
+            let text = buffer.bytes(cb);
+            test.assert_eq(len(text), 4096 + 8);
+            test.assert(bytes.equal(text[0..5], "1000\r"));
+            test.assert(bytes.equal(text[len(text) - 3..len(text)], "a\r\n"));
+        }
+        buffer.drop(heap, c);
+    }
+    unbox_slice(heap, big);
+    let h1 = web.stream_head(heap, buffer.empty(heap, 64), 200, "text/event-stream", true);
+    borrow h1 as &hb in {
+        test.assert(bytes.equal(buffer.bytes(hb), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"));
+    }
+    buffer.drop(heap, h1);
+    let h2 = web.stream_head(heap, buffer.empty(heap, 64), 200, "application/x-ndjson", false);
+    borrow h2 as &hb in {
+        test.assert(index_of(buffer.bytes(hb), "\r\nConnection: close\r\n\r\n") > 0);
+        test.assert(index_of(buffer.bytes(hb), "Content-Length") < 0);
+    }
+    buffer.drop(heap, h2);
+    return 0;
+}

@@ -464,6 +464,7 @@ had been corrected first.)
   each, one `SO_REUSEPORT` listener). Each thread keeps its own store, so it is not a deployable service: a store the threads share
   is not built.
 * **Streaming.** `http.server` can stream a response; `web` cannot declare one. A request body is read whole (a 413 past its buffer).
+  *Corrected 2026-11-28: a streamed response can be declared now, and its chunks framed (§13); a request body is still read whole.*
 
 ## 11. Middleware and who may call
 
@@ -733,7 +734,7 @@ comes early. §11.6 had guessed this ("would show") and §11.9 had measured only
 
 ## 13. An API whose shapes are not this layer's: its error form, and a streamed answer
 
-Status: **a design, written before the code** (2026-11-28). Marks as elsewhere; a sentence that turns out false is corrected here, in place.
+Status: **built** (2026-11-28; designed first, §13.5 says what was shown). Marks as elsewhere; a sentence that turns out false is corrected here, in place.
 
 ### 13.1 What is asked for
 
@@ -784,3 +785,19 @@ with this layer would declare the routes once and hold the key with `web.guard`;
 
 Checking a stream's events against their schema; a streamed *request* body (§10); a 405 in an operation's form (a 405 names a path,
 not an operation, so it has the API's default).
+
+### 13.5 As built, and what was shown
+
+* `error_form`, `respond_stream`, `stream_head` and `chunk` in `src/web.cho`; `dispatch` and `guard` answer in the form of the
+  operation (`answer_refusal`, `refuse_unauthorized`). `unauthorized` and `forbidden` are unchanged.
+* **Five new unit tests** (27 in all, the 22 unchanged and passing): every refusal of `dispatch` with the default form, an operation's
+  own form and none (`test_an_error_form_shapes_the_refusals_of_dispatch`, `test_a_form_of_one_operation_leaves_the_rest_as_they_were`),
+  with a key made of a quote and a backslash escaped in the message; `guard`'s 401s and 403 in both forms
+  (`test_guard_answers_in_the_form_of_the_operation`); the document of a streamed response with and without an event's schema
+  (`test_a_streamed_response_is_documented`); chunks of 0, 1, 15 and 4,096 bytes and both heads (`test_a_chunk_and_the_head_of_a_stream`).
+* **Mutants, 11, each caught by a test:** the form ignored, the default taken where the operation has its own, the message not escaped,
+  the `$` left in, the 422 sentence cut after its first error, the chunk length in decimal, the last chunk without its blank line, the
+  405 without the form, `guard`'s 403 in the default form, the streamed response left out of the document, its schema left out.
+* **Nothing changed without a form:** `examples/users`' served document is the checked-in `openapi.json` byte for byte, and
+  `tests/guarded_e2e.py` passes (9 tests). `tests/e2e.py` was not run here (Schemathesis is not installed on this machine; CI runs it).
+* The store is republished (`scripts/publish.sh`).
