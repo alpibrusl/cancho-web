@@ -464,6 +464,7 @@ had been corrected first.)
   each, one `SO_REUSEPORT` listener). Each thread keeps its own store, so it is not a deployable service: a store the threads share
   is not built.
 * **Streaming.** `http.server` can stream a response; `web` cannot declare one. A request body is read whole (a 413 past its buffer).
+  *Corrected 2026-11-28: a streamed response can be declared now, and its chunks framed (§13); a request body is still read whole.*
 
 ## 11. Middleware and who may call
 
@@ -730,3 +731,73 @@ comes early. §11.6 had guessed this ("would show") and §11.9 had measured only
   the wrong field read, `no_auth` ignored, the default order shifted, the document without alternatives or without the default, the operation
   index off by one) are each caught by a test or by the test run hanging, which the script counts as caught (a broken chain is a loop that does not end).
 * **Not done:** the other record kinds are still scanned (`respond`, `body`, notes); `guard` and `dispatch` do not read them.
+
+## 13. An API whose shapes are not this layer's: its error form, and a streamed answer
+
+Status: **built** (2026-11-28; designed first, §13.5 says what was shown). Marks as elsewhere; a sentence that turns out false is corrected here, in place.
+
+### 13.1 What is asked for
+
+`cancho-gpu` serves language models over the APIs their clients already speak: OpenAI's chat completions (`/v1/chat/completions`,
+`/v1/models`) and the `/api/generate` that `cancho-code`'s agent sends. Today it does so with two servers written by hand on
+`tcp_listen`, one a model, with every route, refusal and key check written twice (`cancho-gpu/docs/one-server.md`). One front written
+with this layer would declare the routes once and hold the key with `web.guard`; two things stop it **[read]**:
+
+1. **The layer's own refusals are `application/problem+json`** (`answer_problem_with`: the 404 of no route, the 422 of parameters, and
+   `unauthorized` and `forbidden`; the 405 is `{"error":"method not allowed"}`). An OpenAI client reads `{"error": {"message": ...}}` and
+   `cancho-code`'s agent `{"error": "..."}`; neither reads a problem document. `respond_error` (§8) only *documents* an `Error`
+   component; nothing the layer answers is in that shape.
+2. **A streamed answer cannot be declared** (§10): `respond` writes `application/json` with a schema. OpenAI's `stream: true` is
+   `text/event-stream`. `http.server` can stream on a socket server (`cancho/docs/http-server.md` section 14, built); the layer can say
+   nothing about it.
+
+### 13.2 The design
+
+* **An error form is data**, like the tokens of §11: `error_form(heap, api, op, content_type, template)` declares the body of every
+  refusal the layer writes for `op` (`op` -1: the API's default, for the 404 of a path that names no operation and the 405), with one
+  `$` where the message goes, written as the inside of a JSON string. OpenAI's: `{"error":{"message":"$","type":"invalid_request_error","param":null,"code":null}}`;
+  `/api/generate`'s: `{"error":"$"}`. Without one, the layer answers as it does now, byte for byte (the users documents and suites are
+  the check). The message is the problem's `detail` ("no such route", "send Authorization: Bearer <token>", ...); for a 422 it is the
+  errors as one sentence, `/query/limit: must be at most 100; /header/x: is required`, since a form has one place for a message. No
+  callback: the template is text, and the layer does the escaping, so an application cannot write an unescaped message into a body.
+* **The refusals read the form of their operation.** `dispatch` knows the operation (or the path, for a 405); `guard` takes the
+  operation already. `unauthorized` and `forbidden` keep their signatures and answers (an application that calls them directly is
+  unchanged); `guard` calls versions that read the form.
+* **A streamed response is declared**: `respond_stream(heap, api, op, status, description, media_type, node)` writes
+  `content: {<media_type>: {schema: <node>}}`, where `node` is one event's schema (-1: none). Nothing about the stream is checked at run
+  time: the layer has no hand in the bytes `http.server`'s `stream` sends, and saying otherwise in the document would be a claim. Two
+  helpers frame what the application sends, so that no application writes the chunked framing by hand: `stream_head(heap, out, status,
+  media_type, keep)` (the head, `Transfer-Encoding: chunked`) and `chunk(heap, out, bytes)` (`<hex length>\r\n<bytes>\r\n`; an empty
+  `bytes` is the last chunk).
+
+### 13.3 Held to (fixed before the code)
+
+* **Nothing changes without a form**: the 22 unit tests unchanged, the served documents of `users`, `users_pg` and `guarded` byte for byte.
+* **Unit tests** in `tests/web_test.cho`: each refusal (404, 405, 422 with one and with several errors, 401 without and with a bad token,
+  403) with the default form, with an operation's own form, and with none; a message with a quote, a backslash and a newline is escaped;
+  the document of an operation with `respond_stream` (with a node and without), derived by hand; `chunk` of 0, 1 and 4,096 bytes and the
+  last chunk; `stream_head` with and without keep-alive.
+* **Mutants** of the new code, each caught: the form ignored, the default used where the operation has one, the message not escaped, the
+  `$` not replaced, the 422 sentence cut after its first error, the chunk length in decimal, the last chunk missing its blank line.
+* **A service that uses both**: `cancho-gpu`'s front (its own repository, its own tests), which is what the design is for.
+
+### 13.4 Not in it
+
+Checking a stream's events against their schema; a streamed *request* body (§10); a 405 in an operation's form (a 405 names a path,
+not an operation, so it has the API's default).
+
+### 13.5 As built, and what was shown
+
+* `error_form`, `respond_stream`, `stream_head` and `chunk` in `src/web.cho`; `dispatch` and `guard` answer in the form of the
+  operation (`answer_refusal`, `refuse_unauthorized`). `unauthorized` and `forbidden` are unchanged.
+* **Five new unit tests** (27 in all, the 22 unchanged and passing): every refusal of `dispatch` with the default form, an operation's
+  own form and none (`test_an_error_form_shapes_the_refusals_of_dispatch`, `test_a_form_of_one_operation_leaves_the_rest_as_they_were`),
+  with a key made of a quote and a backslash escaped in the message; `guard`'s 401s and 403 in both forms
+  (`test_guard_answers_in_the_form_of_the_operation`); the document of a streamed response with and without an event's schema
+  (`test_a_streamed_response_is_documented`); chunks of 0, 1, 15 and 4,096 bytes and both heads (`test_a_chunk_and_the_head_of_a_stream`).
+* **Mutants, 11, each caught by a test:** the form ignored, the default taken where the operation has its own, the message not escaped,
+  the `$` left in, the 422 sentence cut after its first error, the chunk length in decimal, the last chunk without its blank line, the
+  405 without the form, `guard`'s 403 in the default form, the streamed response left out of the document, its schema left out.
+* **Nothing changed without a form:** `examples/users`' served document is the checked-in `openapi.json` byte for byte, and
+  `tests/guarded_e2e.py` passes (9 tests). `tests/e2e.py` was not run here (Schemathesis is not installed on this machine; CI runs it).
+* The store is republished (`scripts/publish.sh`).
