@@ -22,7 +22,7 @@ and by Schemathesis, and benchmarked against FastAPI, Go and C ([below](#benchma
 [`src/web.cho`](src/web.cho) declares each operation once -- its route, parameters, body and
 responses -- and the router and the OpenAPI document both come from that declaration
 (the document is checked in as [`examples/users/openapi.json`](examples/users/openapi.json),
-so a change to the API is a change to a file). `web.dispatch` judges a request's path, query and header parameters with the
+so a change to the API is a change to a file). `web.dispatch` judges a request's path, query, header and cookie parameters with the
 schema nodes that document them *before* the handler runs, so the handler is not reached for a request that breaks the
 contract (`examples/users` uses it; [`docs/design.md`](docs/design.md) §9). `web.guard` enforces what the document says about who may call (bearer tokens held as data; [`docs/design.md`](docs/design.md) §11,
 `examples/guarded`). A parameter's default is declared once and lands in the slot and in the document ([`docs/design.md`](docs/design.md) §12).
@@ -30,12 +30,13 @@ An API can be served under a path prefix chosen at start-up, beside whatever els
 `examples/mounted`). `web.check_body` judges a request body against its declared node, and an API with an error shape of its own
 declares it once: every refusal the layer writes, a body's included, is then in that shape, and the document describes it
 ([`docs/design.md`](docs/design.md) §15, `examples/formed`). An `OPTIONS` to a declared path is answered by the layer, a 204 with `Allow`,
-unless the application declared one itself ([`docs/design.md`](docs/design.md) §16).
+unless the application declared one itself ([`docs/design.md`](docs/design.md) §16). A cookie is a parameter like the others, read from the
+`Cookie` header ([`docs/design.md`](docs/design.md) §17).
 
 ## What you get
 
 * **One declaration.** An operation's route, parameters, body and responses are written once; the router and the OpenAPI 3.1 document are made from it, so a route cannot be served and undocumented.
-* **Parameters judged before the handler.** `web.dispatch` checks every declared path, query and header parameter against its schema node, refuses an unknown or repeated query key, and answers the 404, the 405 or the 422 itself; the handler reads valid values from a slot table.
+* **Parameters judged before the handler.** `web.dispatch` checks every declared path, query, header and cookie parameter against its schema node, refuses an unknown or repeated query key, and answers the 404, the 405 or the 422 itself; the handler reads valid values from a slot table.
 * **Every error at once.** A body that breaks the rules gets all of its errors, each with its JSON Pointer, as RFC 9457 `application/problem+json`. No coercion.
 * **Or in your own error shape.** `web.error_form` and `web.error_item` declare an API's error body once (`{"error":{"status":${status},"message":"$","details":${errors}}}`);
   every refusal of the layer (a body's 400, 415 and 422, a parameter's 422, the 404, 405, 401 and 403) is written in it, and
@@ -337,7 +338,11 @@ The document says `"servers":[{"url":"/api"}]`, which OpenAPI 3.1 reads as "appe
 letters, digits, `-`, `.`, `_`, `~`; anything else is ignored and `web.mounted(api)` says what took. `web.under(api, path)` is where the
 routed part of a path begins (-1: not the API's), for a service that routes with `web.find` (`docs/design.md` §14, `examples/mounted`).
 
-A request header is `web.header_param(heap, api, op, "Idempotency-Key", node, false)`; a plain-text answer is
+A request header is `web.header_param(heap, api, op, "Idempotency-Key", node, false)`, and a cookie
+`web.cookie_param(heap, api, op, "session", node, true)`: read from the `Cookie` header (every line of it; its name compared exactly; a
+value in double quotes is what is between them), judged as sent, a `duplicate` if it is named twice (RFC 6265 says not to rely on their
+order), at `/cookie/session` when refused, and documented `"in": "cookie"`; cookies the operation does not declare are ignored
+(`docs/design.md` §17, `examples/formed`). A plain-text answer is
 `web.respond_text`; `web.optional_body` is a body that may be left out; words are `web.summary`, `web.describe` (an operation), `web.describe_param` (a parameter by
 name) and `web.about` (the document). None of them changes what is routed.
 
@@ -395,6 +400,7 @@ The real binary on a real socket, a real HTTP client, and:
 ```
 cancho test tests/web_test.cho src/*.cho build/deps/*.cho --std     # `web` unit tests (after a build has fetched build/deps)
 cancho test tests/options_test.cho src/*.cho build/deps/*.cho --std # and those of `OPTIONS` (design section 16)
+cancho test tests/cookie_test.cho src/*.cho build/deps/*.cho --std  # and of cookie parameters (section 17)
 python3 tests/guarded_e2e.py      # examples/guarded on a socket: 401, 403, the access log
 python3 tests/mounted_e2e.py      # examples/mounted on a socket: the API under /api, the rest the application's, Schemathesis
 python3 tests/formed_e2e.py       # examples/formed on a socket: every refusal in the API's own shape, and as problem+json without it
@@ -456,9 +462,10 @@ deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
 examples/guarded/         `web.guard` and `web.log_line` on a socket; tests/guarded_e2e.py holds it to its document
 examples/mounted/         `web.mount`: the API under a prefix and a page at the root, and a declared `OPTIONS`; tests/mounted_e2e.py holds it to its document
-examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape; tests/formed_e2e.py holds it to its document
+examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape, and two cookies; tests/formed_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 tests/options_test.cho     unit tests of the `OPTIONS` answers, whole answers derived by hand
+tests/cookie_test.cho      unit tests of cookie parameters: slots, refusals and the document, derived by hand
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work
                           (`ab.sh` times two builds of the service, alternated: is a change free?)

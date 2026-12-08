@@ -1154,3 +1154,96 @@ hook to add headers to the answers the layer writes (its refusals): an applicati
   (listed twice), `OPTIONS` not declarable, a declared `OPTIONS` documented as `delete`, the 204 keeping a connection `keep` closes, an
   error form taking the `OPTIONS` answer, the 204 without `Allow`, and `OPTIONS` matched in another case.
 * **What it costs** was not measured: a 405 now makes one more `route.find`, and an `OPTIONS` is answered on the 405's path.
+
+## 17. Cookie parameters
+
+Status: **built** (designed first; §17.5 says what was built and shown).
+
+### 17.1 What is asked for
+
+OpenAPI 3.1 has four places for a parameter, `path`, `query`, `header` and `cookie` (the Parameter Object's `in`). This layer declares
+the first three **[read, `src/web.cho`, `param`: `where` is 0, 1 or 2]**; a value the client keeps in a cookie (`session`, `theme`) is read
+by the application by hand from the `Cookie` header, judged by nothing, and missing from the document.
+
+### 17.2 The design
+
+* **`cookie_param(heap, api, op, name, node, required) -> Api`**, as `header_param`: a parameter whose `where` is 3. Its slot, its
+  default (`default_int`, `default_bool`, `default_text`), `slot`, `present` and the accessors are those of any parameter (§9.3, §12).
+* **Where it is read.** The `Cookie` request header (its name in any case), RFC 6265 §4.2.1: `name=value` pairs separated by `;` and a
+  space. Every `Cookie` field line of the request is read, in order, as one list: HTTP/1.1 clients send one (RFC 6265 §5.4), and a
+  proxy that turns HTTP/2's several into one joins them with `; ` (RFC 9113 §8.2.3), which reads the same. Each piece between two `;`
+  loses its leading and trailing spaces and tabs, and is split at its first `=`: the bytes before it are the name, compared with the
+  declared name exactly (a cookie's name is case-sensitive), and the bytes after it the value. A value in double quotes
+  (`cookie-value = DQUOTE *cookie-octet DQUOTE`, §4.1.1) is the bytes between them. *The RFC texts are from memory: the session's network
+  did not reach `rfc-editor.org`.*
+* **A cookie the API does not declare is ignored.** Cookies are not a closed set as an operation's query keys are (§9.10): a browser
+  sends every cookie of the site's jar, whatever the operation, so `unknown` would refuse requests the client did not compose.
+* **A malformed header is not refused as such.** A piece with no `=`, or an empty name, is no cookie and is skipped; the rest of the
+  header is still read. The value of a declared cookie is judged as sent by its node, as a header's is (§9.10): no percent-decoding (RFC
+  6265 gives a cookie's value no encoding), so a byte the cookie grammar does not allow (a space, a comma, a `\`) is the node's to
+  accept or refuse. *Choice:* the same as the readers looked at **[read, from the packages on PyPI and the one installed]**: Werkzeug
+  3.1 skips a piece it cannot read up to the next `;` (`sansio/http.py`, `parse_cookie`); Django 6.1 and Starlette 1.7 take a piece with
+  no `=` as a cookie with an empty name (`http/cookie.py`, `requests.py`, `cookie_parser`), which no declared name is.
+* **A declared cookie named twice is refused, `duplicate`**, as a query key is (§9.4). RFC 6265 §4.2.2 says a server SHOULD NOT rely on
+  the order of two cookies of one name in the header (they were set with different `Path` or `Domain` attributes), and the readers
+  disagree: Werkzeug keeps both and answers the first for `cookies[name]` (a `MultiDict`, its `parse_cookie` docstring), Django and
+  Starlette keep the last (a `dict` written in order). Choosing one is choosing at random from the client's point of view. *Consequence,
+  stated:* a browser that holds `session` for `/` and for `/api` sends both and is refused until one goes, so an API that declares a
+  cookie should set it under one path. A second copy of an undeclared cookie is not looked at.
+* **Refused as any parameter:** absent and required is `required`; a value its node refuses has the node's code; the pointer is
+  `/cookie/<name>` (escaped as RFC 6901 says, as the others); in the operation's error form if it has one (§15), else in the
+  problem document's `errors`, the same 422.
+* **The document** writes it in the operation's `parameters` with `"in": "cookie"`, `required`, its description and its schema (with
+  `default`), as a header.
+* Records: a parameter record with `where` 3; nothing new.
+
+### 17.3 Held to (fixed before the code)
+
+* **Nothing changes for an operation without a cookie:** the unit tests of §9 to §16 unchanged and passing, the served documents the
+  committed ones, the end-to-end suites passing, the authority reports unchanged.
+* **Unit tests** in `tests/cookie_test.cho`: a required, an integer with a default and a text with a default among other cookies, with
+  their slots (offsets into the request head); spaces and tabs around a piece; a quoted value; the header's name in another case; two
+  `Cookie` lines; a cookie's name in another case not found; `duplicate` within one line and across two; malformed pieces (`;;`, `junk`,
+  `=x`, a lone `;`) skipped; an undeclared cookie ignored, twice too; `%41` judged as three bytes; `required`, `type`, `choice`, `maximum`
+  with `/cookie/...`; the refusal in an error form; and the document, derived by hand, with `"in":"cookie"` and `default`.
+* **On a socket:** `examples/formed` gets `GET /notes/:id` with a required cookie `session` and an optional `theme` (`light` or `dark`,
+  `light` by default); `tests/formed_e2e.py` sends them with both copies (in the form and as problem+json), and Schemathesis generates
+  cookies from both documents.
+* **Mutants** of the new code, each caught by a unit test and listed in §17.5.
+
+### 17.4 Not in it
+
+`Set-Cookie` (a response header, `response_header`); signing, sessions, expiry; Python's octal escapes inside a quoted value (Werkzeug
+undoes them, this layer gives the bytes as sent); a cookie name matched in another case; `style`/`explode` of OpenAPI for a cookie that
+holds an array or an object (a cookie is one scalar here, as a header is).
+
+### 17.5 As built, and what was shown
+
+* In `src/web.cho`: `cookie_param` (a parameter record with `where` 3), `find_cookie` and `is_cookie_header`, which `check_param` calls
+  for a cookie and then judges the value as it judges a header's; `put_error` writes `/cookie/`; in `src/openapi.cho`, `put_param` writes
+  `"in":"cookie"`. Nothing else: defaults, slots, the error form and the 422 are the parameters' own.
+* **Unit tests, four, in `tests/cookie_test.cho`:** `test_a_cookie_is_read_from_the_cookie_header_into_its_slot` (14 requests: the
+  slots and offsets, spaces and tabs, the header's name in another case, a quoted value, a lone quote, `a=b`, two `Cookie` lines,
+  pieces that are no cookie, undeclared cookies twice and names that contain the declared one, `%41` as sent, a cookie beside a header,
+  a cookie not taken as a query key), `test_a_cookie_is_refused_by_rule_at_its_pointer` (`required`, a piece `session` with no `=`, a name
+  in another case or with a space before `=`, `duplicate` in one line and across two, `min_length` of `""`, `max_length`, `type` for `x`
+  and `%35`, `maximum`, `choice`, three at once, a name escaped in its pointer), `test_a_cookie_is_refused_in_the_form_of_its_operation`
+  and `test_a_cookie_is_documented_in_cookie` (derived by hand: `"in":"cookie"`, `required`, an integer and a text `default`). The 51 tests
+  of the other two files pass unchanged. CI runs the new file.
+* **On a socket:** `examples/formed` has `GET /notes/:id` with the cookies `session` (required, 1..64) and `theme` (`light` or `dark`,
+  `light` by default), answering `{"id":..,"theme":..}`. `tests/formed_e2e.py`, 14 tests (three new): three cookie headers that reach the
+  handler, both copies; five that are refused (absent, twice, `Session`, `theme=blue`, `session=""`), in the form and as problem+json;
+  the two parameters documented in `cookie`. Schemathesis 628 and 648 cases in the suite's run, and 3,648 in one run of 500 examples by
+  hand, none failing. **Schemathesis sends the cookies:** with them documented `in: header` (a mutant built into `examples/formed`), it
+  reports `ST202 Schema-valid request rejected`.
+* **Nothing else changed:** `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `pgen`'s output, `tests/guarded_e2e.py`
+  (9), `tests/mounted_e2e.py` (10; 515 cases) pass; the six authority reports are unchanged. The one expectation that moved is the 405 of
+  `PUT`-only `/notes/{id}` in `tests/formed_e2e.py`, whose path now has `GET` too (`Allow: PUT, GET, OPTIONS`).
+* **Mutants, 18, each caught by a unit test:** a cookie declared as a header, the `Cookie` header's name compared in its case, only the
+  first `Cookie` line read, the duplicate not refused, the last of two taken, leading blanks kept, trailing blanks kept, a tab not a blank,
+  quotes kept, a lone quote stripped, a split at the last `=`, a piece without `=` taken as a name, a name compared as a prefix, the piece
+  after a `;` skipped, a cookie's value percent-decoded, its pointer under `/header/`, a cookie documented in `header`, the duplicate not
+  passed on to the judging. One survived the first run (a piece without `=` taken as a name: its value would have been a slice that ends
+  before it starts), for want of a test of a bare `session`; it has two now and is caught.
+* **What it costs** was not measured: an operation without a cookie is unchanged; one with `k` cookies reads the `Cookie` lines `k`
+  times, each a pass over their bytes.

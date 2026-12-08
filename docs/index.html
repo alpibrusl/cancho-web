@@ -182,7 +182,7 @@ Content-Type: <span class="y">application/problem+json</span>
 
 <div class="three">
   <div><h3>One declaration</h3><p>The route, its parameters, body and responses, written once as data. The router and the OpenAPI 3.1 document are both made from it, so a route cannot be served and undocumented.</p></div>
-  <div><h3>One boundary</h3><p>A path, query or header parameter that breaks its schema never reaches the handler: it is a <code>422</code> that lists every error, each with where it is. A body is checked by the same schema nodes before anything is stored.</p></div>
+  <div><h3>One boundary</h3><p>A path, query, header or cookie parameter that breaks its schema never reaches the handler: it is a <code>422</code> that lists every error, each with where it is. A body is checked by the same schema nodes before anything is stored.</p></div>
   <div><h3>One contract</h3><p>The served OpenAPI document is a file in the repository, and a test compares the two byte for byte. Every response in the tests must be one the document declares, and a generator tries to break it.</p></div>
 </div>
 
@@ -223,7 +223,7 @@ provably pure (235 of 404 functions)</pre>
     <tbody>
       <tr><th>A body breaks the schema</th><td><code>422</code> with every error and its pointer. An unknown key is an error too.</td></tr>
       <tr><th>The body is not JSON, or the content type is not</th><td><code>400</code> with the byte it failed at; <code>415</code> for another content type.</td></tr>
-      <tr><th>A path, query or header parameter breaks its schema, a query key is unknown or repeated</th><td><code>422</code> from <code>web.dispatch</code>, before the handler runs: every error, each at <code>/query/limit</code>, <code>/path/id</code> or <code>/header/…</code> with a code (<code>maximum</code>, <code>type</code>, <code>unknown</code>, <code>duplicate</code>). A client that misspells <code>limit</code> is told, not served the default.</td></tr>
+      <tr><th>A path, query, header or cookie parameter breaks its schema, a query key or a cookie is repeated, a query key is unknown</th><td><code>422</code> from <code>web.dispatch</code>, before the handler runs: every error, each at <code>/query/limit</code>, <code>/path/id</code>, <code>/header/…</code> or <code>/cookie/…</code> with a code (<code>maximum</code>, <code>type</code>, <code>unknown</code>, <code>duplicate</code>). A client that misspells <code>limit</code> is told, not served the default.</td></tr>
       <tr><th>No such route, or the wrong method</th><td><code>404</code> as <code>problem+json</code>; <code>405</code> with <code>Allow</code>; an <code>OPTIONS</code> the application did not declare is a <code>204</code> with <code>Allow</code>. All written by <code>dispatch</code>.</td></tr>
       <tr><th>A user is deleted</th><td><code>204</code> with no body and neither <code>Content-Length</code> nor <code>Content-Type</code>, framed correctly even when pipelined.</td></tr>
       <tr><th>The store is full</th><td><code>503</code>, not a crash. The example holds up to 100,000 users or 64 MiB.</td></tr>
@@ -344,7 +344,7 @@ let id_value = web.int_arg(args, id_slot);   // valid, 1..99</code></pre>
   <h2>What you get</h2>
   <div class="grid">
     <div><h3>Operations</h3><p>Method, path pattern, an operation id; the route id is what the handler tests.</p></div>
-    <div><h3>Typed parameters</h3><p>Path, query and header parameters with a schema node each, written to the document <em>and</em> checked by <code>dispatch</code> before the handler runs. Values arrive in a slot table, already valid, with the default the declaration gives an absent one.</p></div>
+    <div><h3>Typed parameters</h3><p>Path, query, header and cookie parameters with a schema node each, written to the document <em>and</em> checked by <code>dispatch</code> before the handler runs. Values arrive in a slot table, already valid, with the default the declaration gives an absent one.</p></div>
     <div><h3>Validated bodies</h3><p><code>cancho-schema</code>: every error, a JSON Pointer each, strict objects, string length in code points.</p></div>
     <div><h3>problem+json</h3><p>RFC 9457, with <code>errors</code> and <code>count</code> for a body, and a named <code>Problem</code> component in the document.</p></div>
     <div><h3>OpenAPI 3.1</h3><p>Generated at start-up, checked against a stock validator, diffed in CI. Components, shared path parameters, response headers, plain-text answers.</p></div>

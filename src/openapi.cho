@@ -195,8 +195,10 @@ fn put_param[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s sch
         o = json.put_string(heap, o, "path");
     } else if rec(api, i, 2) == 1 {
         o = json.put_string(heap, o, "query");
-    } else {
+    } else if rec(api, i, 2) == 2 {
         o = json.put_string(heap, o, "header");
+    } else {
+        o = json.put_string(heap, o, "cookie");
     }
     o = json.put_key(heap, o, "required");
     o = json.put_bool(heap, o, rec(api, i, 6) == 1);

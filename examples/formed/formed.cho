@@ -7,11 +7,13 @@ edition 5;
 //
 //     POST /notes          {"text": 1..140 characters, "tags": up to 3 of 1..16}    201, the note with an id
 //     PUT  /notes/:id      the same body, `id` 1..999                                 200, the note with that id
+//     GET  /notes/:id      cookies `session` (1..64 characters, required) and `theme` (`light` or `dark`, `light` if absent)
+//                          200, `{"id":..,"theme":..}` (`docs/design.md` section 17)
 //     GET  /openapi.json   the document
 //
 // Every refusal of the layer is `{"error":{"status":<status>,"message":"<why>","details":[{"field":"<JSON Pointer>","issue":"<why>"}]}}`:
 // a wrong `Content-Type` (415), a body that is not JSON (400), a body that breaks `NewNote` (422, every error in `details`), a bad `id`
-// (422), no such route (404), a wrong method (405); and the document describes that shape for each refusal it declares. With `plain` the
+// or a missing, repeated or bad cookie (422), no such route (404), a wrong method (405); and the document describes that shape for each refusal it declares. With `plain` the
 // API declares no form, and the same refusals are `application/problem+json`, as an API that never declared one answers. Nothing is
 // stored: a note is answered back with its id.
 //
@@ -58,6 +60,13 @@ fn setup[&h](heap: &!h Heap, plain: bool) -> [heap] (schema.Schema, web.Api, buf
     s = schema.add_field(heap, s6, note, "id", id, true);
     s = schema.add_field(heap, s, note, "text", text, true);
     s = schema.add_field(heap, s, note, "tags", tags, false);
+    let (s13, session) = schema.new_string(heap, s, 1, 64);
+    let (s14, theme) = schema.new_string(heap, s13, 0, schema.int_max());
+    s = schema.add_choice(heap, s14, theme, "light");
+    s = schema.add_choice(heap, s, theme, "dark");
+    let (s15, view) = schema.new_object(heap, s, true);
+    s = schema.add_field(heap, s15, view, "id", id, true);
+    s = schema.add_field(heap, s, view, "theme", theme, true);
     let (s7, any) = schema.new_string(heap, s, 0, schema.int_max());
     let (s8, status) = schema.new_int(heap, s7, 100, 599);
     let (s9, count) = schema.new_int(heap, s8, 0, schema.int_max());
@@ -90,8 +99,18 @@ fn setup[&h](heap: &!h Heap, plain: bool) -> [heap] (schema.Schema, web.Api, buf
     api = web.respond_refusal(heap, api, op_put, 415, "the body is not application/json");
     api = web.respond_refusal(heap, api, op_put, 422, "the id or the body is not what is declared");
 
-    let (a3, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
-    api = a3;
+    let (a3, op_view) = web.operation(heap, api, "GET", "/notes/:id", "viewNote");
+    api = web.path_param(heap, a3, op_view, "id", id);
+    api = web.cookie_param(heap, api, op_view, "session", session, true);
+    api = web.cookie_param(heap, api, op_view, "theme", theme, false);
+    borrow s as &dsr in {
+        api = web.default_text(heap, api, dsr, op_view, "theme", "light");
+    }
+    api = web.respond(heap, api, op_view, 200, "the note's id and the theme it is shown in", view);
+    api = web.respond_refusal(heap, api, op_view, 422, "the id or a cookie is not what is declared");
+
+    let (a4, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
+    api = a4;
     if !plain {
         api = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"details\":${errors}}}");
         api = web.error_item(heap, api, 0 - 1, "{\"field\":\"${pointer}\",\"issue\":\"$\"}");
@@ -99,6 +118,7 @@ fn setup[&h](heap: &!h Heap, plain: bool) -> [heap] (schema.Schema, web.Api, buf
 
     api = web.component(heap, api, "NewNote", new_note);
     api = web.component(heap, api, "Note", note);
+    api = web.component(heap, api, "View", view);
     api = web.component(heap, api, "Problem", problem);
 
     var doc = buffer.empty(heap, 16);
@@ -156,8 +176,29 @@ fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x, &b](heap: &!h Heap, api: &r web.A
     if id == web.answered() {
         return (routed, next);
     }
-    if id == 3 {
+    if id == 4 {
         return (server.reply(heap, routed, 200, doc, keep), next);
+    }
+    if id == 3 {
+        // The cookies were judged by `dispatch`: `theme` is `light` or `dark`, as sent, or absent and then its declared default.
+        var w = json.writer(heap, 64);
+        w = json.begin_object(heap, w);
+        w = json.put_key(heap, w, "id");
+        w = json.put_int(heap, w, web.int_arg(args, 0));
+        w = json.put_key(heap, w, "theme");
+        if web.present(args, 2) {
+            w = json.put_string(heap, w, request[web.text_start(args, 2)..web.text_end(args, 2)]);
+        } else {
+            w = json.put_string(heap, w, web.default_text_of(api, 3, "theme"));
+        }
+        w = json.end_object(heap, w);
+        let view = json.finish(w);
+        var answer = routed;
+        borrow view as &vb in {
+            answer = server.reply_as(heap, answer, 200, "application/json", buffer.bytes(vb), keep, "");
+        }
+        buffer.drop(heap, view);
+        return (answer, next);
     }
     // POST /notes (1) and PUT /notes/:id (2): the body is judged by the layer, and refused in the API's form.
     let tape = box_slice(heap, json.tape_len(body), 0);
