@@ -27,13 +27,18 @@ schema nodes that document them *before* the handler runs, so the handler is not
 contract (`examples/users` uses it; [`docs/design.md`](docs/design.md) §9). `web.guard` enforces what the document says about who may call (bearer tokens held as data; [`docs/design.md`](docs/design.md) §11,
 `examples/guarded`). A parameter's default is declared once and lands in the slot and in the document ([`docs/design.md`](docs/design.md) §12).
 An API can be served under a path prefix chosen at start-up, beside whatever else the server serves ([`docs/design.md`](docs/design.md) §14,
-`examples/mounted`).
+`examples/mounted`). `web.check_body` judges a request body against its declared node, and an API with an error shape of its own
+declares it once: every refusal the layer writes, a body's included, is then in that shape, and the document describes it
+([`docs/design.md`](docs/design.md) §15, `examples/formed`).
 
 ## What you get
 
 * **One declaration.** An operation's route, parameters, body and responses are written once; the router and the OpenAPI 3.1 document are made from it, so a route cannot be served and undocumented.
 * **Parameters judged before the handler.** `web.dispatch` checks every declared path, query and header parameter against its schema node, refuses an unknown or repeated query key, and answers the 404, the 405 or the 422 itself; the handler reads valid values from a slot table.
 * **Every error at once.** A body that breaks the rules gets all of its errors, each with its JSON Pointer, as RFC 9457 `application/problem+json`. No coercion.
+* **Or in your own error shape.** `web.error_form` and `web.error_item` declare an API's error body once (`{"error":{"status":${status},"message":"$","details":${errors}}}`);
+  every refusal of the layer (a body's 400, 415 and 422, a parameter's 422, the 404, 405, 401 and 403) is written in it, and
+  `web.respond_refusal` documents it with a schema derived from that same template.
 * **A contract that is a file.** The served document is byte for byte the checked-in `openapi.json`, and Schemathesis generates requests from it.
 * **Who may call, declared and enforced.** Bearer schemes, `require` and `no_auth` are written to the document and can be read back, and `web.guard` checks a request against them: 401, 403, or through. The tokens are data, not a callback.
 * **Under a prefix, beside a site.** `web.mount(heap, api, "/api")` serves the API, declared without the prefix, under `/api/`; `dispatch`
@@ -110,8 +115,9 @@ clones them beside this one.
 ## Examples
 
 Three runnable services, all held to their own OpenAPI document by the end-to-end tests: `examples/users` (the CRUD API below),
-`examples/users_pg` (the same API on PostgreSQL) and `examples/users_threads` (the same loop in two threads of one process). Two smaller
-ones show one feature each: `examples/guarded` (who may call) and `examples/mounted` (an API under a prefix beside a page).
+`examples/users_pg` (the same API on PostgreSQL) and `examples/users_threads` (the same loop in two threads of one process). Three smaller
+ones show one feature each: `examples/guarded` (who may call), `examples/mounted` (an API under a prefix beside a page) and
+`examples/formed` (request bodies judged by the layer, every refusal in the API's own error shape).
 
 ### A session
 
@@ -269,6 +275,27 @@ then `web.require(heap, api, op, "admin")` once for each token that will do (alt
 An API whose errors are not `problem+json` names its error schema `Error` and answers with
 `web.respond_error(heap, api, op, 404, "no such user")`.
 
+A request body is judged by the layer, in the loop after `dispatch`, against the node its `web.body` declared: a `Content-Type` that is
+not `application/json` is a 415, a body that does not parse a 400, a body that breaks the node a 422 that lists every error. Without an
+error form the answers are the problem documents `examples/users` writes by hand, byte for byte. The tape, the slots and the error room
+are the caller's, so the handler reads the values afterwards:
+
+    let (judged, good) = web.check_body(heap, api, sc, id, request, table, body, tape, slots, errs, routed, keep);
+    if !good { return judged; }                     // the 415, 400 or 422 is already written
+
+An API with an error shape of its own declares it once, as a template: `$` inside a string is the message, `${status}` the status,
+`${errors}` the list of errors, each written by an item whose strings hold `${pointer}`, `$` and `${code}`:
+
+    api = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"details\":${errors}}}");
+    api = web.error_item(heap, api, 0 - 1, "{\"field\":\"${pointer}\",\"issue\":\"$\"}");
+    api = web.respond_refusal(heap, api, op, 422, "the body is not a NewNote");
+
+Every refusal of the layer is then in it, a parameter's and a body's of one operation alike
+(`{"error":{"status":422,"message":"/text: is too short","details":[{"field":"/text","issue":"is too short"}]}}`), and
+`respond_refusal` documents each with the form's media type and a JSON Schema derived from the template (without a form it is
+`respond_problem`). A template that is not JSON, or has a hole where it cannot be filled, traps at start-up (`web.form_takes` asks
+first); `-1` is the API's default, an operation id its own (`docs/design.md` §15, `examples/formed`).
+
 What was declared can be asked back, so that a gate need not keep a second table: `web.requirements(api, op)` is how many alternatives
 `op` has (its own `require` calls, else the document's default; 0 for an open operation, for one that does not exist, and for one about which
 nothing was declared), `web.requirement(api, op, i)` the scheme of the `i`-th (an empty text beyond the last) and `web.is_open(api, op)` whether
@@ -311,7 +338,7 @@ A request header is `web.header_param(heap, api, op, "Idempotency-Key", node, fa
 name) and `web.about` (the document). None of them changes what is routed.
 
 `web` is also a package, so a project does not copy it: `scripts/publish.sh` writes the store
-[`.cancho-vcs`](.cancho-vcs) from `src/web.cho` and `src/openapi.cho` (one module, published as one source), with `cancho-schema` recorded as its requirement, and a project's
+[`.cancho-vcs`](.cancho-vcs) from `src/web.cho`, `src/openapi.cho` and `src/refusals.cho` (one module, published as one source), with `cancho-schema` recorded as its requirement, and a project's
 `cancho.toml` names it (`[dependencies.web]`, `git`, a `rev` that has the store, `path = ".cancho-vcs"`; the project
 names `cancho-schema` too, to import it). CI checks that the committed store is what the source publishes
 (`scripts/publish.sh --check`).
@@ -358,9 +385,10 @@ The real binary on a real socket, a real HTTP client, and:
 cancho test tests/web_test.cho src/*.cho build/deps/*.cho --std     # `web` unit tests (after a build has fetched build/deps)
 python3 tests/guarded_e2e.py      # examples/guarded on a socket: 401, 403, the access log
 python3 tests/mounted_e2e.py      # examples/mounted on a socket: the API under /api, the rest the application's, Schemathesis
+python3 tests/formed_e2e.py       # examples/formed on a socket: every refusal in the API's own shape, and as problem+json without it
 benches/check.sh                  # the Go and C implementations still do the same work (seconds)
 scripts/check-authority.sh        # what the service can touch (`cancho authority`) is the pinned docs/authority.json
-EXAMPLE=users_pg scripts/check-authority.sh   # likewise for users_pg, users_threads, guarded, mounted (docs/authority-<name>.json)
+EXAMPLE=users_pg scripts/check-authority.sh   # likewise for users_pg, users_threads, guarded, mounted, formed (docs/authority-<name>.json)
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds the pinned compiler and
@@ -404,17 +432,19 @@ causes, one in the example and one in cancho's `std.buffer`, both fixed.
 ```
 src/web.cho                the declaration layer: operations, parameters, bodies, responses -> router; dispatch, mount, guard
 src/openapi.cho            the rest of the module `web`: the OpenAPI document written from the same declaration
+src/refusals.cho           and its error forms (an API's own error shape) and `check_body`, the request body judged
 examples/users/users.cho   the service: schemas, the declared API, handlers, store, the loop
 examples/users/openapi.json  the contract as a file, checked against what the service serves
 scripts/build.sh          fetch + verify the locked packages, then build
 scripts/check-authority.sh  the service's `cancho authority` report against docs/authority.json (CI fails when it changes)
 docs/authority.json       what the users service can touch, as last approved: effects, bounds, foreign symbols
-docs/authority-*.json     the same for guarded, mounted, users_pg (it adds `net_out` and `fs_read("/dev/urandom")`: the database and a login
+docs/authority-*.json     the same for guarded, mounted, formed, users_pg (it adds `net_out` and `fs_read("/dev/urandom")`: the database and a login
                           nonce) and users_threads (it adds `conc`); none has a foreign symbol
 deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
 examples/guarded/         `web.guard` and `web.log_line` on a socket; tests/guarded_e2e.py holds it to its document
 examples/mounted/         `web.mount`: the API under a prefix and a page at the root; tests/mounted_e2e.py holds it to its document
+examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape; tests/formed_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work

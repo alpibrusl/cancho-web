@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publish the module `web` (`src/web.cho` and `src/openapi.cho`) as a package: the `cancho-vcs` store a project names in its `cancho.toml`
+# Publish the module `web` (`src/web.cho`, `src/openapi.cho` and `src/refusals.cho`) as a package: the `cancho-vcs` store a project names in its `cancho.toml`
 #
 #   [dependencies.web]
 #   git = "https://github.com/alpibrusl/cancho-web"
@@ -10,8 +10,9 @@
 # `.github/workflows/ci.yml` (a consumer fetches it from there; it must be named in the consumer's own project file too,
 # which is where the consumer's program imports it). A store refuses a changed body, so it is rebuilt, never appended to.
 #
-# The module is two files, to keep each under 2,000 lines, and `cancho vcs publish` takes one file: the store is published from the two
-# joined (`src/web.cho`, then `src/openapi.cho` without its `module web;` line), which is one source, the module as a consumer gets it.
+# The module is three files, to keep each under 2,000 lines, and `cancho vcs publish` takes one file: the store is published from the three
+# joined (`src/web.cho`, then `src/openapi.cho` and `src/refusals.cho` without their `module web;` line), which is one source, the module
+# as a consumer gets it.
 #
 #   scripts/publish.sh           rebuild .cancho-vcs from src/*.cho (commit the result)
 #   scripts/publish.sh --check   rebuild it in a temporary directory and fail if it is not the committed one
@@ -30,7 +31,7 @@ out=$here/.cancho-vcs
 [ "${1:-}" = --check ] && out=$work/store
 rm -rf "$out"
 mkdir "$work/src"
-{ cat "$here/src/web.cho"; grep -vx 'module web;' "$here/src/openapi.cho"; } > "$work/src/web.cho"
+{ cat "$here/src/web.cho"; grep -vx 'module web;' "$here/src/openapi.cho"; grep -vx 'module web;' "$here/src/refusals.cho"; } > "$work/src/web.cho"
 (cd "$work" && "$CANCHO" vcs publish --std --store "$out" --requires "$work/schema.lock" src/web.cho >/dev/null)
 if [ "${1:-}" = --check ]; then
   diff -r "$work/store" "$here/.cancho-vcs" >/dev/null || { echo "publish: .cancho-vcs is not what src/*.cho publishes; run scripts/publish.sh" >&2; exit 1; }

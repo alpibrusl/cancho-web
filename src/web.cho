@@ -67,7 +67,9 @@ pub res struct Api {
 //   stream:    13, op, status, text_off, text_len, node (one event's schema, or -1), type_off, type_len  (§13)
 //   mount:     14, text_off, text_len, 0, 0, 0, 0, 0      (the prefix the API is served under, §14; the latest is `index[0]`)
 //   text default: 15, the parameter's record, text_off, text_len, 0, 0, 0, 0      (§12)
-// A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text.
+//   item:      16, op (-1: the API's default), template_off, template_len, 0, 0, 0, 0      (one error of a form's `${errors}`, §15)
+// A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text, -5 a refusal
+// (in the operation's form if it has one, else the problem response, §15). The form and item records are read in `src/refusals.cho`.
 fn rec_width() -> [] int {
     return 8;
 }
@@ -574,6 +576,13 @@ pub fn respond_error[&h, &d](heap: &!h Heap, a: Api, op: int, status: int, descr
     return response(heap, a, op, status, description, 0 - 3);
 }
 
+// A response that is a refusal the layer writes for `op` (`docs/design.md` §15): with no error form for `op` it is the shared problem
+// response, as `respond_problem` writes it; with one, `content` of the form's media type and the JSON Schema of its template (the
+// description is this status's own).
+pub fn respond_refusal[&h, &d](heap: &!h Heap, a: Api, op: int, status: int, description: &d [byte]) -> [heap] Api {
+    return response(heap, a, op, status, description, 0 - 5);
+}
+
 // A streamed response (`docs/design.md` §13): `content` of `media_type` (`text/event-stream`, `application/x-ndjson`, ...) with `node`
 // the schema of one event (-1: none). It is what the document says; the bytes are the application's, sent with `http.server`'s
 // `stream` after `stream_head`, each framed by `chunk`. Nothing checks an event against `node`.
@@ -583,77 +592,6 @@ pub fn respond_stream[&h, &d, &t](heap: &!h Heap, a: Api, op: int, status: int, 
     let (t2, mt) = text_add(heap, t1, media_type);
     let rc = put_rec(heap, recs, tag_stream(), op, status, at, len(description), node, mt, len(media_type));
     return Api { router: router, recs: rc, text: t2, ops: ops, index: index };
-}
-
-// The body of every refusal the layer writes for `op` (-1: for any operation without its own, and for the 404 and 405 of a request
-// that names none), for an API whose errors are not `application/problem+json` (`docs/design.md` §13): `template` with one `$` where
-// the message goes, as the inside of a JSON string (the layer escapes it), sent as `content_type`. A template without a `$` traps: it
-// would say nothing of why.
-pub fn error_form[&h, &c, &t](heap: &!h Heap, a: Api, op: int, content_type: &c [byte], template: &t [byte]) -> [heap] Api {
-    if dollar_of(template) < 0 {
-        trap();
-    }
-    let Api { router, recs, text, ops, index } = a;
-    let (t1, ct) = text_add(heap, text, content_type);
-    let (t2, tt) = text_add(heap, t1, template);
-    let rc = put_rec(heap, recs, tag_form(), op, ct, len(content_type), tt, len(template), 0, 0);
-    return Api { router: router, recs: rc, text: t2, ops: ops, index: index };
-}
-
-fn dollar_of[&t](template: &t [byte]) -> [] int {
-    var i = 0;
-    while i < len(template) {
-        if int_of(template[i]) == 36 {
-            return i;
-        }
-        i = i + 1;
-    }
-    return 0 - 1;
-}
-
-// The form record for `op`: its own, else the API's default, else -1.
-fn form_of[&a](api: &a Api, op: int) -> [] int {
-    var dflt = 0 - 1;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_form() {
-            if rec(api, i, 1) == op && op >= 0 {
-                return i;
-            }
-            if rec(api, i, 1) == 0 - 1 && dflt < 0 {
-                dflt = i;
-            }
-        }
-        i = i + rec_width();
-    }
-    return dflt;
-}
-
-// A refusal of `op` (-1: none): in its form when the API declares one, else the problem document of `title` and `detail`.
-fn answer_refusal[&h, &a, &t, &d, &x](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, status: int, title: &t [byte], detail: &d [byte], keep: bool, extra: &x [byte]) -> [heap] buffer.Buffer {
-    let f = form_of(api, op);
-    if f < 0 {
-        return answer_problem_with(heap, out, status, title, detail, keep, extra);
-    }
-    let template = text_of(api, rec(api, f, 4), rec(api, f, 5));
-    let d = dollar_of(template);
-    var w = json.writer(heap, 64 + len(detail));
-    w = json.put_string(heap, w, detail);
-    let quoted = json.finish(w);
-    var body = buffer.append(heap, buffer.empty(heap, len(template) + 64 + len(detail)), template[0..d]);
-    borrow quoted as &qb in {
-        let q = buffer.bytes(qb);
-        body = buffer.append(heap, body, q[1..len(q) - 1]);
-    }
-    buffer.drop(heap, quoted);
-    body = buffer.append(heap, body, template[d + 1..len(template)]);
-    var answer = out;
-    borrow body as &bb in {
-        answer = http.respond_head_with(heap, answer, status, text_of(api, rec(api, f, 2), rec(api, f, 3)), len(buffer.bytes(bb)), keep, extra);
-        answer = buffer.append(heap, answer, buffer.bytes(bb));
-    }
-    buffer.drop(heap, body);
-    return answer;
 }
 
 // The head of a streamed answer: the status, `media_type`, `Transfer-Encoding: chunked` and whether the connection stays open. Each
@@ -1239,17 +1177,13 @@ fn put_error[&h, &n](heap: &!h Heap, eb: buffer.Buffer, first: bool, place: int,
     }
     ptr = put_segment(heap, ptr, name);
     if plain {
-        // the sentence of an error form (§13): `/query/limit: must be at most 100`, the errors joined by `; `
+        // for an error form (§13, §15): the pointer alone; `explain` keeps where it is and its code
         var p = eb;
-        if !first {
-            p = buffer.append(heap, p, "; ");
-        }
         borrow ptr as &pb in {
             p = buffer.append(heap, p, buffer.bytes(pb));
         }
         buffer.drop(heap, ptr);
-        p = buffer.append(heap, p, ": ");
-        return buffer.append(heap, p, code_message_of(code));
+        return p;
     }
     var w = json.writer(heap, 128);
     w = json.begin_object(heap, w);
@@ -1442,9 +1376,11 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
 }
 
 // `judge` again, for a request already known to break its declaration: the same errors, and the first `most_reported()` of them written
-// into a new buffer as the entries of a 422's `errors`. Answers the buffer and the count.
-fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
+// into a new buffer as the entries of a 422's `errors`. Answers the buffer, the list and the count. For an error form (`plain`) the buffer
+// holds the errors' pointers instead, one after the other, and the list three ints for each: where its pointer is, its length, its code.
+fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, vec.Vec[int], int) {
     var b = buffer.empty(heap, 256);
+    var list = vec.empty(heap, 16, 0);
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
     let first = vec.get(api.index, 2 * id + 1);
@@ -1456,7 +1392,11 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
         let code = check_param(api, sc, i, operation, request, table, params, base, query, args, scratch, k);
         if code != 0 && errors < most_counted() {
             if errors < most_reported() {
-                b = put_error(heap, b, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code, plain);
+                let (nb, nl) = listed(heap, b, list, plain, code);
+                b = put_error(heap, nb, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code, plain);
+                borrow b as &bb in {
+                    list = ended(nl, bb, plain);
+                }
             }
             errors = errors + 1;
         }
@@ -1473,13 +1413,41 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
             at = 0 - 1;
         } else {
             if errors < most_reported() {
-                b = put_error(heap, b, errors == 0, 1, query[ua..ue], schema.err_unknown(), plain);
+                let (nb, nl) = listed(heap, b, list, plain, schema.err_unknown());
+                b = put_error(heap, nb, errors == 0, 1, query[ua..ue], schema.err_unknown(), plain);
+                borrow b as &bb in {
+                    list = ended(nl, bb, plain);
+                }
             }
             errors = errors + 1;
             at = resume;
         }
     }
-    return (b, errors);
+    return (b, list, errors);
+}
+
+// For an error form, the start of an entry of the list: where its pointer begins, and its code (`ended` writes its length).
+fn listed[&h](heap: &!h Heap, b: buffer.Buffer, list: vec.Vec[int], plain: bool, code: int) -> [heap] (buffer.Buffer, vec.Vec[int]) {
+    if !plain {
+        return (b, list);
+    }
+    var at = 0;
+    borrow b as &bb in {
+        at = buffer.size(bb);
+    }
+    return (b, vec.push(heap, vec.push(heap, vec.push(heap, list, at), 0), code));
+}
+
+fn ended[&b](list: vec.Vec[int], b: &b buffer.Buffer, plain: bool) -> [] vec.Vec[int] {
+    if !plain {
+        return list;
+    }
+    var l = list;
+    borrow mut l as &!lw in {
+        let n = vec.size(lw);
+        vec.set(lw, n - 2, buffer.size(b) - vec.get(lw, n - 3));
+    }
+    return l;
 }
 
 // `{"type":"about:blank","title":..,"status":..,"detail":..}` as `application/problem+json`.
@@ -1571,15 +1539,18 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
         return (out, id);
     }
     let formed = form_of(api, id) >= 0;
-    let (eb, count) = explain(heap, api, sc, id, request, table, params, base, args, scratch, formed);
+    let (eb, list, count) = explain(heap, api, sc, id, request, table, params, base, args, scratch, formed);
     var answer = out;
     borrow eb as &er in {
         if formed {
-            answer = answer_refusal(heap, api, id, answer, 422, "Unprocessable Content", buffer.bytes(er), keep, "");
+            borrow list as &lr in {
+                answer = answer_listed(heap, api, id, answer, 422, buffer.bytes(er), lr, keep);
+            }
         } else {
             answer = answer_parameters(heap, answer, count, er, keep);
         }
     }
+    vec.drop(heap, list);
     buffer.drop(heap, eb);
     return (answer, answered());
 }

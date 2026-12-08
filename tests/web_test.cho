@@ -1,6 +1,7 @@
 import std.buffer;
 import std.bytes;
 import std.http;
+import std.json;
 import std.test;
 import schema;
 import web;
@@ -1503,6 +1504,310 @@ fn test_a_text_default_is_not_an_error_form[&h](heap: &!h Heap) -> [heap] int {
         }
     }
     web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The request body, judged by the layer, and its refusals in a form (`docs/design.md` §15)
+// ---------------------------------------------------------------------
+
+// `examples/users`' `NewUser`, fields in its order (slots 0..4: name, email, age, role, tags), and an API with a body four ways:
+//   1 POST  /users        a body
+//   2 PUT   /users/:id    a path parameter (1..99) and a body
+//   3 PATCH /users/:id    an optional body
+//   4 GET   /plain        no body
+fn body_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    var s = schema.empty(heap);
+    let (s1, name) = schema.new_string(heap, s, 1, 64);
+    let (s2, email) = schema.new_string(heap, s1, 3, 120);
+    let (s3, age) = schema.new_int(heap, s2, 0, 150);
+    let (s4, role) = schema.new_string(heap, s3, 0, schema.int_max());
+    s = schema.add_choice(heap, s4, role, "admin");
+    s = schema.add_choice(heap, s, role, "user");
+    s = schema.add_choice(heap, s, role, "guest");
+    let (s5, tag) = schema.new_string(heap, s, 1, 16);
+    let (s6, tags) = schema.new_array(heap, s5, tag, 0, 8);
+    let (s7, new_user) = schema.new_object(heap, s6, true);
+    s = schema.add_field(heap, s7, new_user, "name", name, true);
+    s = schema.add_field(heap, s, new_user, "email", email, false);
+    s = schema.add_field(heap, s, new_user, "age", age, false);
+    s = schema.add_field(heap, s, new_user, "role", role, false);
+    s = schema.add_field(heap, s, new_user, "tags", tags, false);
+    let (s8, id) = schema.new_int(heap, s, 1, 99);
+    s = s8;
+    var api = web.empty(heap);
+    let (a1, create) = web.operation(heap, api, "POST", "/users", "create");
+    api = web.body(heap, a1, create, new_user);
+    let (a2, put) = web.operation(heap, api, "PUT", "/users/:id", "put");
+    api = web.path_param(heap, a2, put, "id", id);
+    api = web.body(heap, api, put, new_user);
+    let (a3, patch) = web.operation(heap, api, "PATCH", "/users/:id", "patch");
+    api = web.path_param(heap, a3, patch, "id", id);
+    api = web.optional_body(heap, api, patch, new_user);
+    let (a4, plain) = web.operation(heap, api, "GET", "/plain", "plain");
+    return (a4, s);
+}
+
+// What `web.check_body` made of the request `raw` (its head and its body) for operation `op`: `pass|` and the first five slots (each
+// 7 before the call), or the answer as `status|content type|body`, its `Content-Length` checked.
+fn judged[&h, &a, &s, &r](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, op: int, raw: &r [byte]) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    var result = buffer.empty(heap, 128);
+    borrow mut table as &!tw in {
+        let n = http.parse(raw, contents(tw));
+        test.assert(n > 0);
+        let body = raw[n..len(raw)];
+        let tape = box_slice(heap, json.tape_len(body), 0);
+        let slots = box_slice(heap, schema.slot_count(sc) + 5, 7);
+        let errs = box_slice(heap, schema.errors_len(16), 0);
+        borrow mut tape as &!pw in {
+            borrow mut slots as &!uw in {
+                borrow mut errs as &!ew in {
+                    let (answer, good) = web.check_body(heap, api, sc, op, raw, contents(tw), body, contents(pw), contents(uw), contents(ew), buffer.empty(heap, 64), false);
+                    borrow answer as &ab in {
+                        if good {
+                            test.assert_eq(len(buffer.bytes(ab)), 0);
+                            result = buffer.append(heap, result, "pass");
+                            let seen = contents(uw);
+                            var k = 0;
+                            while k < 5 {
+                                result = buffer.push(heap, result, byte_of(124));
+                                result = put_int(heap, result, seen[k]);
+                                k = k + 1;
+                            }
+                        } else {
+                            let checked = describe_answer(heap, buffer.empty(heap, 64), buffer.bytes(ab));
+                            buffer.drop(heap, checked);
+                            let read = read_answer(heap, buffer.bytes(ab));
+                            borrow read as &rb in {
+                                result = buffer.append(heap, result, buffer.bytes(rb));
+                            }
+                            buffer.drop(heap, read);
+                        }
+                    }
+                    buffer.drop(heap, answer);
+                }
+            }
+        }
+        unbox_slice(heap, errs);
+        unbox_slice(heap, slots);
+        unbox_slice(heap, tape);
+    }
+    unbox_slice(heap, table);
+    return result;
+}
+
+fn body_is[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, op: int, raw: &r [byte], want: &w [byte]) -> [heap] int {
+    let got = judged(heap, api, sc, op, raw);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), want));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+// The README's session: what `examples/users` answers for a body with four errors.
+fn users_422() -> [] &static [byte] {
+    return "422|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":4,\"errors\":[{\"pointer\":\"/name\",\"code\":\"min_length\",\"detail\":\"is too short\"},{\"pointer\":\"/age\",\"code\":\"maximum\",\"detail\":\"is above the maximum\"},{\"pointer\":\"/role\",\"code\":\"choice\",\"detail\":\"is not one of the allowed values\"},{\"pointer\":\"/nope\",\"code\":\"unknown\",\"detail\":\"is not a known field\"}]}";
+}
+
+fn users_415() -> [] &static [byte] {
+    return "415|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Unsupported Media Type\",\"status\":415,\"detail\":\"send Content-Type: application/json\"}";
+}
+
+// Without a form, the refusals are the ones `examples/users` writes by hand, byte for byte; a good body is parsed with its slots.
+fn test_a_body_without_a_form_is_answered_as_before[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = body_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", users_415());
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", users_415());
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/jsonx\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", users_415());
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"name\":", "400|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"unexpected end of input at byte 8\"}");
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 44\r\n\r\n{\"name\":\"\",\"age\":151,\"role\":\"root\",\"nope\":1}", users_422());
+            // Good: its type in any case and with a parameter; the slots are the tape nodes of the fields it has.
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: 23\r\n\r\n{\"name\":\"Ada\",\"age\":36}", "pass|2|-1|4|-1|-1");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", "pass|2|-1|-1|-1|-1");
+            // An optional body: none is good, with no type; one that is sent is judged.
+            body_is(heap, ar, sr, 3, "PATCH /users/5 HTTP/1.0\r\n\r\n", "pass|-1|-1|-1|-1|-1");
+            body_is(heap, ar, sr, 3, "PATCH /users/5 HTTP/1.0\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", users_415());
+            // A required body that is empty is the 400 of a document that is not there.
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", "400|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"unexpected end of input at byte 0\"}");
+            // No body declared: nothing judged, nothing parsed.
+            body_is(heap, ar, sr, 4, "GET /plain HTTP/1.0\r\n\r\n", "pass|7|7|7|7|7");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// `body_api` with a default form that carries the status and the errors, a default item, `POST /users` (1) in a form of its own with
+// the message alone, and `PATCH /users/:id` (3) with an item of its own.
+fn body_formed_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    let (api, s) = body_api(heap);
+    var a = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"errors\":${errors}}}");
+    a = web.error_item(heap, a, 0 - 1, "{\"field\":\"${pointer}\",\"issue\":\"$\",\"code\":\"${code}\"}");
+    a = web.error_form(heap, a, 1, "application/json; charset=utf-8", "{\"error\":\"$\"}");
+    a = web.error_item(heap, a, 3, "{\"at\":\"${pointer}\"}");
+    return (a, s);
+}
+
+fn test_a_body_is_refused_in_the_form_of_its_operation[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = body_formed_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            // An operation's own form, with the message alone: the 422's errors as one sentence.
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", "415|application/json; charset=utf-8|{\"error\":\"send Content-Type: application/json\"}");
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"name\":", "400|application/json; charset=utf-8|{\"error\":\"unexpected end of input at byte 8\"}");
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 44\r\n\r\n{\"name\":\"\",\"age\":151,\"role\":\"root\",\"nope\":1}", "422|application/json; charset=utf-8|{\"error\":\"/name: is too short; /age: is above the maximum; /role: is not one of the allowed values; /nope: is not a known field\"}");
+            // The API's form and item: the status, the message and every error with its pointer, message and code.
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", "415|application/json|{\"error\":{\"status\":415,\"message\":\"send Content-Type: application/json\",\"errors\":[]}}");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"name\"x}", "400|application/json|{\"error\":{\"status\":400,\"message\":\"unexpected character at byte 7\",\"errors\":[]}}");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 44\r\n\r\n{\"name\":\"\",\"age\":151,\"role\":\"root\",\"nope\":1}", "422|application/json|{\"error\":{\"status\":422,\"message\":\"/name: is too short; /age: is above the maximum; /role: is not one of the allowed values; /nope: is not a known field\",\"errors\":[{\"field\":\"/name\",\"issue\":\"is too short\",\"code\":\"min_length\"},{\"field\":\"/age\",\"issue\":\"is above the maximum\",\"code\":\"maximum\"},{\"field\":\"/role\",\"issue\":\"is not one of the allowed values\",\"code\":\"choice\"},{\"field\":\"/nope\",\"issue\":\"is not a known field\",\"code\":\"unknown\"}]}}");
+            // A pointer into an array, and a key with a quote, escaped wherever it is written.
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 33\r\n\r\n{\"name\":\"a\",\"tags\":[\"ok\",\"\"],\"a\\\"b\":1}", "422|application/json|{\"error\":{\"status\":422,\"message\":\"/tags/1: is too short; /a\\\"b: is not a known field\",\"errors\":[{\"field\":\"/tags/1\",\"issue\":\"is too short\",\"code\":\"min_length\"},{\"field\":\"/a\\\"b\",\"issue\":\"is not a known field\",\"code\":\"unknown\"}]}}");
+            // An operation's own item in the API's form.
+            body_is(heap, ar, sr, 3, "PATCH /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"name\":\"\"}", "422|application/json|{\"error\":{\"status\":422,\"message\":\"/name: is too short\",\"errors\":[{\"at\":\"/name\"}]}}");
+            // What passes is untouched by a form.
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", "pass|2|-1|-1|-1|-1");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// One operation, `PUT /users/:id`: a refusal of its path parameter (`dispatch`) and of its body (`check_body`) are one shape; the 404
+// and the 405 (no operation: the API's form) carry their status and no errors.
+fn test_a_parameter_and_a_body_refusal_of_one_operation_have_one_shape[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = body_formed_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            answers(heap, ar, sr, "PUT /users/0 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"name\":\"Ada\"}", "422|application/json|{\"error\":{\"status\":422,\"message\":\"/path/id: is below the minimum\",\"errors\":[{\"field\":\"/path/id\",\"issue\":\"is below the minimum\",\"code\":\"minimum\"}]}}");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"name\":\"a\"x}", "400|application/json|{\"error\":{\"status\":400,\"message\":\"unexpected character at byte 11\",\"errors\":[]}}");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"age\":-1}", "422|application/json|{\"error\":{\"status\":422,\"message\":\"/name: is required; /age: is below the minimum\",\"errors\":[{\"field\":\"/name\",\"issue\":\"is required\",\"code\":\"required\"},{\"field\":\"/age\",\"issue\":\"is below the minimum\",\"code\":\"minimum\"}]}}");
+            answers(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", "404|application/json|{\"error\":{\"status\":404,\"message\":\"no such route\",\"errors\":[]}}");
+            answers(heap, ar, sr, "DELETE /users/5 HTTP/1.0\r\n\r\n", "405|application/json|{\"error\":{\"status\":405,\"message\":\"method not allowed\",\"errors\":[]}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// Without an item, an error is `{"pointer": ..., "message": ...}`; a message may be said twice; `guard`'s 401 has its status.
+fn test_the_built_in_item_a_message_twice_and_the_status_of_guard[&h](heap: &!h Heap) -> [heap] int {
+    let (api0, s) = body_api(heap);
+    let api = web.error_form(heap, api0, 0 - 1, "application/json", "{\"message\":\"$\",\"again\":\"($)\",\"status\":${status},\"errors\":${errors}}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"name\":\"\"}", "422|application/json|{\"message\":\"/name: is too short\",\"again\":\"(/name: is too short)\",\"status\":422,\"errors\":[{\"pointer\":\"/name\",\"message\":\"is too short\"}]}");
+            answers(heap, ar, sr, "PUT /users/0 HTTP/1.0\r\n\r\n", "422|application/json|{\"message\":\"/path/id: is below the minimum\",\"again\":\"(/path/id: is below the minimum)\",\"status\":422,\"errors\":[{\"pointer\":\"/path/id\",\"message\":\"is below the minimum\"}]}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    let guarded = web.error_form(heap, guard_api(heap), 0 - 1, "application/json", "{\"status\":${status},\"error\":\"$\",\"errors\":${errors}}");
+    let tokens = guard_tokens(heap);
+    borrow guarded as &gr in {
+        borrow tokens as &tr in {
+            gated_formed(heap, gr, tr, "GET /a HTTP/1.0\r\n\r\n", "Bearer|401|application/json|{\"status\":401,\"error\":\"send Authorization: Bearer <token>\",\"errors\":[]}");
+            gated_formed(heap, gr, tr, "GET /a HTTP/1.0\r\nAuthorization: Bearer III\r\n\r\n", "Bearer error=\"insufficient_scope\"|403|application/json|{\"status\":403,\"error\":\"this token may not call this operation\",\"errors\":[]}");
+        }
+    }
+    web.tokens_drop(heap, tokens);
+    web.drop(heap, guarded);
+    return 0;
+}
+
+fn takes[&h, &t](heap: &!h Heap, template: &t [byte], item: bool, want: bool) -> [heap] int {
+    test.assert(web.form_takes(heap, template, item) == want);
+    return 0;
+}
+
+// What a form and an item may be (`error_form` and `error_item` trap on the rest).
+fn test_what_a_form_and_an_item_may_be[&h](heap: &!h Heap) -> [heap] int {
+    takes(heap, "{\"error\":\"$\"}", false, true);
+    takes(heap, openai_form(), false, true);
+    takes(heap, "{\"s\":${status},\"e\":${errors},\"m\":\"$\"}", false, true);
+    takes(heap, " [ \"$\" , ${status} ] ", false, true);
+    takes(heap, "\"$\"", false, true);
+    takes(heap, "{\"m\":\"\\\\$ and \\\"$\\\"\"}", false, true);
+    takes(heap, "", false, false);
+    takes(heap, "{\"error\":\"x\"}", false, false);
+    takes(heap, "{\"error\":$}", false, false);
+    takes(heap, "{\"error\":\"${status}\",\"m\":\"$\"}", false, false);
+    takes(heap, "{\"error\":\"${errors}\",\"m\":\"$\"}", false, false);
+    takes(heap, "{\"s\":${status}}", false, false);
+    takes(heap, "{\"m\":\"$\",\"p\":\"${pointer}\"}", false, false);
+    takes(heap, "{\"m\":\"$\",\"c\":\"${code}\"}", false, false);
+    takes(heap, "{\"m\":\"${nope}\"}", false, false);
+    takes(heap, "{\"m\":\"$\",\"e\":$}", false, false);
+    takes(heap, "{\"m\":\"$\",\"p\":${pointer}}", false, false);
+    takes(heap, "{\"m\":\"$\"", false, false);
+    takes(heap, "{\"m\":\"$\"} x", false, false);
+    takes(heap, "{\"m\":\"$\",\"e\":${errors}x}", false, false);
+    takes(heap, "{\"m\":\"$\",\"s\":${status}${status}}", false, false);
+    takes(heap, "{\"field\":\"${pointer}\",\"issue\":\"$\",\"code\":\"${code}\"}", true, true);
+    takes(heap, "{\"at\":\"${pointer}\"}", true, true);
+    takes(heap, "\"${pointer}: $\"", true, true);
+    takes(heap, "{}", true, true);
+    takes(heap, "{\"s\":${status}}", true, false);
+    takes(heap, "{\"e\":${errors}}", true, false);
+    takes(heap, "{\"s\":\"${status}\"}", true, false);
+    takes(heap, "{\"p\":${pointer}}", true, false);
+    takes(heap, "{\"p\":$}", true, false);
+    takes(heap, "{\"p\":\"${nope}\"}", true, false);
+    takes(heap, "{\"p\":\"$\"", true, false);
+    return 0;
+}
+
+// The document of a refusal: with a form, its media type and the schema of its template (every kind of value, a key with an escape,
+// the item of `${errors}`, the status of each response); an operation's own form; and with none, the problem response, as
+// `respond_problem` writes it.
+fn test_a_refusal_is_documented_in_the_form_of_its_operation[&h](heap: &!h Heap) -> [heap] int {
+    let (s, flag) = schema.new_bool(heap, schema.empty(heap));
+    var api = web.empty(heap);
+    let (a1, post) = web.operation(heap, api, "POST", "/n", "post");
+    api = web.body(heap, a1, post, flag);
+    api = web.respond_refusal(heap, api, post, 400, "bad JSON");
+    api = web.respond_refusal(heap, api, post, 422, "invalid");
+    let (a2, get) = web.operation(heap, api, "GET", "/m", "get");
+    api = web.respond_refusal(heap, a2, get, 404, "no such");
+    api = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"code\":${status},\"message\":\"$\",\"kind\":\"invalid_request\",\"lit\":\"a\\nb\",\"x\\u0041\":\"at $\",\"retry\":false,\"ok\":true,\"param\":null,\"n\":-1.5,\"pair\":[1,\"x\"],\"errors\":${errors}}}");
+    api = web.error_item(heap, api, 0 - 1, "{\"field\":\"${pointer}\",\"code\":\"${code}\",\"issue\":\"$\"}");
+    api = web.error_form(heap, api, get, "application/vnd.x+json", "{\"e\":\"$\"}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/n\":{\"post\":{\"operationId\":\"post\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}},\"responses\":{\"400\":{\"description\":\"bad JSON\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"object\",\"properties\":{\"code\":{\"const\":400},\"message\":{\"type\":\"string\"},\"kind\":{\"const\":\"invalid_request\"},\"lit\":{\"const\":\"a\\nb\"},\"xA\":{\"type\":\"string\"},\"retry\":{\"const\":false},\"ok\":{\"const\":true},\"param\":{\"const\":null},\"n\":{\"const\":-1.5},\"pair\":{\"type\":\"array\",\"prefixItems\":[{\"const\":1},{\"const\":\"x\"}],\"minItems\":2,\"maxItems\":2},\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"issue\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"issue\"],\"additionalProperties\":false}}},\"required\":[\"code\",\"message\",\"kind\",\"lit\",\"xA\",\"retry\",\"ok\",\"param\",\"n\",\"pair\",\"errors\"],\"additionalProperties\":false}},\"required\":[\"error\"],\"additionalProperties\":false}}}},\"422\":{\"description\":\"invalid\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"object\",\"properties\":{\"code\":{\"const\":422},\"message\":{\"type\":\"string\"},\"kind\":{\"const\":\"invalid_request\"},\"lit\":{\"const\":\"a\\nb\"},\"xA\":{\"type\":\"string\"},\"retry\":{\"const\":false},\"ok\":{\"const\":true},\"param\":{\"const\":null},\"n\":{\"const\":-1.5},\"pair\":{\"type\":\"array\",\"prefixItems\":[{\"const\":1},{\"const\":\"x\"}],\"minItems\":2,\"maxItems\":2},\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"issue\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"issue\"],\"additionalProperties\":false}}},\"required\":[\"code\",\"message\",\"kind\",\"lit\",\"xA\",\"retry\",\"ok\",\"param\",\"n\",\"pair\",\"errors\"],\"additionalProperties\":false}},\"required\":[\"error\"],\"additionalProperties\":false}}}}}}},\"/m\":{\"get\":{\"operationId\":\"get\",\"responses\":{\"404\":{\"description\":\"no such\",\"content\":{\"application/vnd.x+json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"e\":{\"type\":\"string\"}},\"required\":[\"e\"],\"additionalProperties\":false}}}}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    web.drop(heap, api);
+    // No form: `respond_refusal` is `respond_problem`, byte for byte.
+    var plain = web.empty(heap);
+    let (p1, p) = web.operation(heap, plain, "POST", "/n", "post");
+    plain = web.respond_refusal(heap, p1, p, 422, "invalid");
+    plain = web.component(heap, plain, "Problem", flag);
+    var problem = web.empty(heap);
+    let (q1, q) = web.operation(heap, problem, "POST", "/n", "post");
+    problem = web.respond_problem(heap, q1, q, 422);
+    problem = web.component(heap, problem, "Problem", flag);
+    borrow problem as &qr in {
+        borrow s as &sr in {
+            let want = web.openapi(heap, qr, sr, "T", "1");
+            borrow want as &wb in {
+                test.assert(index_of(buffer.bytes(wb), "\"422\":{\"$ref\":\"#/components/responses/Problem\"}") > 0);
+                borrow plain as &pr in {
+                    document_is(heap, pr, sr, buffer.bytes(wb));
+                }
+            }
+            buffer.drop(heap, want);
+        }
+    }
+    web.drop(heap, problem);
+    web.drop(heap, plain);
     schema.drop(heap, s);
     return 0;
 }

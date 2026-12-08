@@ -1,0 +1,323 @@
+edition 5;
+
+// `formed` -- an API whose errors have a shape of their own, request bodies included: the example for `web.check_body`, `web.error_form`,
+// `web.error_item` and `web.respond_refusal` (`docs/design.md` section 15).
+//
+//     formed <port> [plain]
+//
+//     POST /notes          {"text": 1..140 characters, "tags": up to 3 of 1..16}    201, the note with an id
+//     PUT  /notes/:id      the same body, `id` 1..999                                 200, the note with that id
+//     GET  /openapi.json   the document
+//
+// Every refusal of the layer is `{"error":{"status":<status>,"message":"<why>","details":[{"field":"<JSON Pointer>","issue":"<why>"}]}}`:
+// a wrong `Content-Type` (415), a body that is not JSON (400), a body that breaks `NewNote` (422, every error in `details`), a bad `id`
+// (422), no such route (404), a wrong method (405); and the document describes that shape for each refusal it declares. With `plain` the
+// API declares no form, and the same refusals are `application/problem+json`, as an API that never declared one answers. Nothing is
+// stored: a note is answered back with its id.
+//
+// Authority (`cancho authority`): `net_in`, `conn_*`, `poll`, `clock`, `heap`, `args`, `err_write`; no `ffi`, no file.
+
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.io;
+import std.json;
+import http.server;
+import schema;
+import web;
+
+// A decimal number, or -1 for empty text, a non-digit, or more than 17 digits.
+fn number_of[&t](text: &t [byte]) -> [] int {
+    if len(text) == 0 || len(text) > 17 {
+        return 0 - 1;
+    }
+    var n = 0;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < 48 || c > 57 {
+            return 0 - 1;
+        }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+// The schema, the API (its form unless `plain`) and the document.
+fn setup[&h](heap: &!h Heap, plain: bool) -> [heap] (schema.Schema, web.Api, buffer.Buffer) {
+    var s = schema.empty(heap);
+    let (s1, text) = schema.new_string(heap, s, 1, 140);
+    let (s2, tag) = schema.new_string(heap, s1, 1, 16);
+    let (s3, tags) = schema.new_array(heap, s2, tag, 0, 3);
+    let (s4, new_note) = schema.new_object(heap, s3, true);
+    s = schema.add_field(heap, s4, new_note, "text", text, true);
+    s = schema.add_field(heap, s, new_note, "tags", tags, false);
+    let (s5, id) = schema.new_int(heap, s, 1, 999);
+    let (s6, note) = schema.new_object(heap, s5, true);
+    s = schema.add_field(heap, s6, note, "id", id, true);
+    s = schema.add_field(heap, s, note, "text", text, true);
+    s = schema.add_field(heap, s, note, "tags", tags, false);
+    let (s7, any) = schema.new_string(heap, s, 0, schema.int_max());
+    let (s8, status) = schema.new_int(heap, s7, 100, 599);
+    let (s9, count) = schema.new_int(heap, s8, 0, schema.int_max());
+    let (s10, one) = schema.new_object(heap, s9, true);
+    s = schema.add_field(heap, s10, one, "pointer", any, true);
+    s = schema.add_field(heap, s, one, "code", any, true);
+    s = schema.add_field(heap, s, one, "detail", any, true);
+    let (s11, errors) = schema.new_array(heap, s, one, 0, schema.int_max());
+    let (s12, problem) = schema.new_object(heap, s11, true);
+    s = schema.add_field(heap, s12, problem, "type", any, true);
+    s = schema.add_field(heap, s, problem, "title", any, true);
+    s = schema.add_field(heap, s, problem, "status", status, true);
+    s = schema.add_field(heap, s, problem, "detail", any, false);
+    s = schema.add_field(heap, s, problem, "count", count, false);
+    s = schema.add_field(heap, s, problem, "errors", errors, false);
+
+    var api = web.empty(heap);
+    let (a1, op_create) = web.operation(heap, api, "POST", "/notes", "createNote");
+    api = web.body(heap, a1, op_create, new_note);
+    api = web.respond(heap, api, op_create, 201, "the note", note);
+    api = web.respond_refusal(heap, api, op_create, 400, "the body is not JSON");
+    api = web.respond_refusal(heap, api, op_create, 415, "the body is not application/json");
+    api = web.respond_refusal(heap, api, op_create, 422, "the body is not a NewNote");
+
+    let (a2, op_put) = web.operation(heap, api, "PUT", "/notes/:id", "putNote");
+    api = web.path_param(heap, a2, op_put, "id", id);
+    api = web.body(heap, api, op_put, new_note);
+    api = web.respond(heap, api, op_put, 200, "the note", note);
+    api = web.respond_refusal(heap, api, op_put, 400, "the body is not JSON");
+    api = web.respond_refusal(heap, api, op_put, 415, "the body is not application/json");
+    api = web.respond_refusal(heap, api, op_put, 422, "the id or the body is not what is declared");
+
+    let (a3, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
+    api = a3;
+    if !plain {
+        api = web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"details\":${errors}}}");
+        api = web.error_item(heap, api, 0 - 1, "{\"field\":\"${pointer}\",\"issue\":\"$\"}");
+    }
+
+    api = web.component(heap, api, "NewNote", new_note);
+    api = web.component(heap, api, "Note", note);
+    api = web.component(heap, api, "Problem", problem);
+
+    var doc = buffer.empty(heap, 16);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            buffer.drop(heap, doc);
+            doc = web.openapi(heap, ar, sr, "Notes API", "1.0.0");
+        }
+    }
+    return (s, api, doc);
+}
+
+// The string at tape node `at`, decoded, as a JSON string into `w`.
+fn put_text[&h, &b, &t](heap: &!h Heap, w: json.Writer, body: &b [byte], tape: &t [int], at: int) -> [heap] json.Writer {
+    let n = json.string_length(body, tape, at);
+    if n <= 0 {
+        return json.put_string(heap, w, "");
+    }
+    let raw = box_slice(heap, n, byte_of(0));
+    var o = w;
+    borrow mut raw as &!rw in {
+        json.string_into(body, tape, at, contents(rw));
+        o = json.put_string(heap, o, contents(rw));
+    }
+    unbox_slice(heap, raw);
+    return o;
+}
+
+// The note `id` of a body `check_body` judged good: `slots[0]` is its text, `slots[1]` its tags (or -1).
+fn note_json[&h, &b, &t, &u](heap: &!h Heap, id: int, body: &b [byte], tape: &t [int], slots: &u [int]) -> [heap] buffer.Buffer {
+    var w = json.writer(heap, 256);
+    w = json.begin_object(heap, w);
+    w = json.put_key(heap, w, "id");
+    w = json.put_int(heap, w, id);
+    w = json.put_key(heap, w, "text");
+    w = put_text(heap, w, body, tape, slots[0]);
+    if slots[1] >= 0 {
+        w = json.put_key(heap, w, "tags");
+        w = json.begin_array(heap, w);
+        var k = 0;
+        while k < json.count(tape, slots[1]) {
+            w = put_text(heap, w, body, tape, json.at(tape, slots[1], k));
+            k = k + 1;
+        }
+        w = json.end_array(heap, w);
+    }
+    w = json.end_object(heap, w);
+    return json.finish(w);
+}
+
+// One parsed request in, one response appended to `out`; `next` is the id the next created note gets, and comes back.
+fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x, &b](heap: &!h Heap, api: &r web.Api, sc: &sc schema.Schema, doc: &d [byte], request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], body: &b [byte], next: int, out: buffer.Buffer) -> [heap] (buffer.Buffer, int) {
+    let keep = http.keeps_alive(table);
+    let (routed, id) = web.dispatch(heap, api, sc, request, table, params, args, scratch, out, keep);
+    if id == web.answered() {
+        return (routed, next);
+    }
+    if id == 3 {
+        return (server.reply(heap, routed, 200, doc, keep), next);
+    }
+    // POST /notes (1) and PUT /notes/:id (2): the body is judged by the layer, and refused in the API's form.
+    let tape = box_slice(heap, json.tape_len(body), 0);
+    let slots = box_slice(heap, schema.slot_count(sc), 0);
+    let errs = box_slice(heap, schema.errors_len(16), 0);
+    var answer = routed;
+    var after = next;
+    borrow mut tape as &!pw in {
+        borrow mut slots as &!uw in {
+            borrow mut errs as &!ew in {
+                let (judged, good) = web.check_body(heap, api, sc, id, request, table, body, contents(pw), contents(uw), contents(ew), answer, keep);
+                answer = judged;
+                if good {
+                    var status = 200;
+                    var note_id = 0;
+                    if id == 1 {
+                        status = 201;
+                        note_id = next;
+                        after = next % 999 + 1;
+                    } else {
+                        note_id = web.int_arg(args, 0);
+                    }
+                    let note = note_json(heap, note_id, body, contents(pw), contents(uw));
+                    borrow note as &nb in {
+                        answer = server.reply_as(heap, answer, status, "application/json", buffer.bytes(nb), keep, "");
+                    }
+                    buffer.drop(heap, note);
+                }
+            }
+        }
+    }
+    unbox_slice(heap, errs);
+    unbox_slice(heap, slots);
+    unbox_slice(heap, tape);
+    return (answer, after);
+}
+
+fn run[&h, &k, &l, &i](heap: &!h Heap, clock: &k Clock, listener: &!l Listener, con: &!i Io, port: int, plain: bool) -> [heap, conn_accept, conn_read, conn_write, poll, clock, err_write] int {
+    match poller_new() {
+        Polling::Ok(p) => {
+            var srv = server.open(heap, p, listener, 16384, 0, 9);
+            let (sc, api, doc) = setup(heap, plain);
+            var line = buffer.append(heap, buffer.empty(heap, 64), "listening on ");
+            line = buffer.push_nat(heap, line, port);
+            line = buffer.push(heap, line, byte_of(10));
+            borrow line as &lb in {
+                io.error_all(con, buffer.bytes(lb));
+            }
+            buffer.drop(heap, line);
+            var widest = 1;
+            var wide = 2;
+            borrow api as &ar in {
+                if web.most_params(ar) > 1 {
+                    widest = web.most_params(ar);
+                }
+                wide = web.most_args(ar);
+            }
+            let params = box_slice(heap, 2 * widest, 0);
+            let args = box_slice(heap, wide, 0);
+            let scratch = box_slice(heap, 256, byte_of(0));
+            var out = buffer.empty(heap, 4096);
+            var next = 1;
+            while true {
+                srv = server.wait(heap, srv, clock, listener, 1000);
+                var more = true;
+                while more {
+                    var slot = 0 - 1;
+                    borrow mut srv as &!sw in {
+                        slot = server.next(heap, sw);
+                    }
+                    if slot < 0 {
+                        more = false;
+                    } else {
+                        borrow mut out as &!ob in {
+                            buffer.clear(ob);
+                        }
+                        borrow srv as &sr in {
+                            borrow mut params as &!pw in {
+                                borrow mut args as &!aw in {
+                                    borrow mut scratch as &!cw in {
+                                        borrow api as &ar in {
+                                            borrow sc as &scr in {
+                                                borrow doc as &dr in {
+                                                    let (answer, after) = handle(heap, ar, scr, buffer.bytes(dr), server.head(sr), server.parsed(sr), contents(pw), contents(aw), contents(cw), server.body(sr), next, out);
+                                                    out = answer;
+                                                    next = after;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        borrow mut srv as &!sw in {
+                            borrow out as &ob in {
+                                server.respond(sw, buffer.bytes(ob));
+                            }
+                        }
+                    }
+                }
+            }
+            server.close(heap, srv);
+            buffer.drop(heap, out);
+            buffer.drop(heap, doc);
+            web.drop(heap, api);
+            schema.drop(heap, sc);
+            unbox_slice(heap, scratch);
+            unbox_slice(heap, args);
+            unbox_slice(heap, params);
+            return 0;
+        }
+        Polling::Failed(e) => {
+            return 4;
+        }
+    }
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(fs);
+    release(ffi);
+    var status = 2;
+    borrow args as &g in {
+        var plain = false;
+        var good = arg_count(g) == 2;
+        if arg_count(g) == 3 && bytes.equal(arg(g, 2), "plain") {
+            plain = true;
+            good = true;
+        }
+        if good {
+            let port = number_of(arg(g, 1));
+            if port > 0 && port < 65536 {
+                status = 3;
+                borrow net as &nn in {
+                    match tcp_listen(nn, port, 1024, 0) {
+                        Listening::Ok(l) => {
+                            var listener = l;
+                            borrow mut listener as &!lh in {
+                                listener_nonblocking(lh);
+                                borrow mut heap as &!h in {
+                                    borrow mut io as &!i in {
+                                        borrow clock as &c in {
+                                            status = run(h, c, lh, i, port, plain);
+                                        }
+                                    }
+                                }
+                            }
+                            listener_close(listener);
+                        }
+                        Listening::Failed(e) => {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(net);
+    release(clock);
+    release(args);
+    release(io);
+    release(heap);
+    return status;
+}

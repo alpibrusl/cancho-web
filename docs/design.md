@@ -1,7 +1,7 @@
 # cancho-web: a FastAPI-shaped layer for cancho
 
 > **Status: design, one real example built (§7), its declaration half extracted (§8), and parameters validated by
-> construction built (§9, 2026-10-08)**: the module `web` (`src/web.cho`, and `src/openapi.cho` for the document) writes the router and the OpenAPI document from one declaration, and
+> construction built (§9, 2026-10-08)**: the module `web` (`src/web.cho`, `src/openapi.cho` for the document and `src/refusals.cho` for error forms and bodies) writes the router and the OpenAPI document from one declaration, and
 > `web.dispatch` judges a request's declared parameters before the handler runs. Middleware is not built; the first section
 > says what this does *not* try to be.
 
@@ -757,11 +757,11 @@ with this layer would declare the routes once and hold the key with `web.guard`;
 ### 13.2 The design
 
 * **An error form is data**, like the tokens of §11: `error_form(heap, api, op, content_type, template)` declares the body of every
-  refusal the layer writes for `op` (`op` -1: the API's default, for the 404 of a path that names no operation and the 405), with one
-  `$` where the message goes, written as the inside of a JSON string. OpenAI's: `{"error":{"message":"$","type":"invalid_request_error","param":null,"code":null}}`;
+  refusal the layer writes for `op` (`op` -1: the API's default, for the 404 of a path that names no operation and the 405), a JSON
+  value with `$` where the message goes, inside a string (and, since §15, `${status}` and `${errors}` where a value goes). OpenAI's: `{"error":{"message":"$","type":"invalid_request_error","param":null,"code":null}}`;
   `/api/generate`'s: `{"error":"$"}`. Without one, the layer answers as it does now, byte for byte (the users documents and suites are
   the check). The message is the problem's `detail` ("no such route", "send Authorization: Bearer <token>", ...); for a 422 it is the
-  errors as one sentence, `/query/limit: must be at most 100; /header/x: is required`, since a form has one place for a message. No
+  errors as one sentence, `/query/limit: must be at most 100; /header/x: is required`, and `${errors}` lists them one by one (§15). No
   callback: the template is text, and the layer does the escaping, so an application cannot write an unescaped message into a body.
 * **The refusals read the form of their operation.** `dispatch` knows the operation (or the path, for a 405); `guard` takes the
   operation already. `unauthorized` and `forbidden` keep their signatures and answers (an application that calls them directly is
@@ -906,3 +906,141 @@ template (`/{tenant}/api`); serving the static files (the application's, as said
 * **The module is two files now.** `src/web.cho` had passed 2,000 lines (2,240); the document writer moved to `src/openapi.cho`, which
   declares the same module (cancho `docs/modules.md` §3.2). `cancho vcs publish` takes one file, so `scripts/publish.sh` publishes the two
   joined, and `scripts/check-authority.sh` and the unit tests take `src/*.cho`.
+
+## 15. A request body judged by the layer, and refused in the API's own error shape
+
+Status: **built** (designed first; §15.5 says what was built and shown). A new section rather than more of
+§13: §13 gave the refusals the layer *already wrote* a shape; this adds a refusal the layer did not write at all (the body's), a form that
+can carry the errors as a list, and a form that the document describes. §13's form is what it extends, and §13.2 points here.
+
+### 15.1 What is asked for
+
+An application whose errors already have a shape of its own (`{"error": "<message>"}`, `{"error": {"code": ..., "message": ...}}`) should
+be able to move onto this layer route by route without its clients seeing two shapes. Three things stop it **[read, `src/web.cho`,
+`examples/users/users.cho`]**:
+
+1. **The layer does not judge a body.** Every example does it by hand (`examples/users`' `create`: the `Content-Type`, `json.parse`,
+   `schema.validate`) and writes `application/problem+json` for the 415, the 400 and the 422, so a body refusal is problem+json whatever
+   form the API declares (§13 covers `dispatch`'s 404, 405 and 422 of parameters, and `guard`'s 401 and 403; nothing else).
+2. **A form has one hole, the message.** A 422's errors become one sentence (`/query/limit: must be at most 100; ...`); a shape with a
+   list of errors, each with where it is, cannot be written, nor one that carries the status.
+3. **The document does not know the form.** `respond_problem` documents problem+json, which an operation with a form does not answer;
+   `respond_error` documents `application/json` with a component `Error`, a schema node the application writes again, by hand, beside the
+   template it already wrote, so the two can disagree, and its media type is not the form's.
+
+The 413 of a body too large is not the layer's: `http.server` answers it, in its own `{"error": ...}`, before the request is handed to
+the application **[read, `cancho/packages/http-server/server.cho`, `refuse_with`]**, so neither `dispatch` nor the application sees it.
+
+### 15.2 The design
+
+* **`check_body(heap, api, sc, op, request, table, body, tape, slots, errs, out, keep) -> (out, bool)`** judges the body of `op` against the
+  node `body` (or `optional_body`) declared for it, in this order: the `Content-Type` is `application/json` (any case, parameters allowed:
+  `application/json; charset=utf-8`), else **415**; the body parses (`json.parse`), else **400**; it is a value of the node
+  (`schema.validate`), else **422** listing every error. `true`: the body is good, `tape` holds it and `slots` its fields (as
+  `schema.validate` leaves them), `out` is untouched. `false`: `out` holds the whole answer. `tape` (`json.tape_len(body)` ints),
+  `slots` (`schema.slot_count`) and `errs` (`schema.errors_len(n)`: how many errors are listed) are the caller's, as `dispatch`'s tables
+  are: the handler reads the values from them afterwards, and a tape too small for the body is the 400 `json.parse` answers for it.
+  An operation that declared no body has nothing to judge (`true`, nothing parsed); an empty body where the body is optional is good
+  (`slots` all -1).
+* **Without a form, the answers are the ones `examples/users` writes today, byte for byte:** the 415 is
+  `{"type":"about:blank","title":"Unsupported Media Type","status":415,"detail":"send Content-Type: application/json"}`, the 400 has the
+  `detail` `<json.error_message> at byte <n>`, and the 422 is `schema.problem` (`count` and every stored error with its pointer, code and
+  detail), all `application/problem+json`. *Choice:* the example's bytes, so that a service can replace its hand-written check with this
+  call and its clients see nothing change.
+* **With a form, every refusal is in it:** the operation's own form, else the API's default (§13), with the same information a client
+  of the problem document gets: the status, a message (the 415's and the 400's `detail`; for a 422, the errors as one sentence, as §13's
+  422 of parameters), and the list of errors, each a JSON Pointer and its message (and code).
+* **Two more holes in a form, and the form of one error.** A form's template is a JSON value. `$`, inside a string, is the message (as in
+  §13; every `$` is, so a template may say it twice). Two holes stand where a value stands, outside any string: `${status}`, the status
+  as a number, and `${errors}`, the list of errors as a JSON array (`[]` for a refusal that has none: the 404, the 405, the 401, the 403,
+  the 400 and the 415). Each error in the list is written by **`error_item(heap, api, op, template)`** (`op` -1: the API's default),
+  a JSON value whose strings may hold `${pointer}` (where: `/query/limit`, `/path/id`, `/header/X-Trace`, `/name`, `/tags/0`), `$` (its
+  message: `is too short`) and `${code}` (its code: `min_length`). Without one, an error is `{"pointer":"${pointer}","message":"$"}`.
+  The text that fills a string hole is escaped by the layer (no callback, as in §13).
+* **A template that is not one is refused at declaration.** `error_form` and `error_item` trap, at start-up, on a template that is not a
+  JSON value once its holes are filled, on `${status}` or `${errors}` inside a string or in an item, on `$` outside a string, on a `${`
+  that is none of the holes, and (a form) on one with no `$` (as now). `form_takes(template, item)` answers whether a template would be
+  taken, for an application that reads one from its configuration and would rather not trap.
+* **The document describes the form: `respond_refusal(heap, api, op, status, description)`** declares a response that is a refusal the
+  layer writes for `op`. Without a form for `op` it is written as `respond_problem` writes it, byte for byte (`{"$ref":
+  "#/components/responses/Problem"}`). With one it is `{"description": ..., "content": {<the form's media type>: {"schema": <S>}}}`, where
+  `S` is the JSON Schema of the template: an object is `{"type":"object","properties":{...},"required":[every key],
+  "additionalProperties":false}`; a string with a hole is `{"type":"string"}`; a string, a number, `true`, `false` or `null` with none is
+  `{"const": <it>}`; `${status}` is `{"const": <this response's status>}`; `${errors}` is `{"type":"array","items": <the item's S>}`; an array
+  is `{"type":"array","prefixItems":[...],"minItems":n,"maxItems":n}`. *Choice:* derived from the template, not declared as a schema node:
+  the template is what the layer writes, and a second declaration of the same shape is one that can disagree with it (problem 3).
+  `respond_error` and `respond_problem` are unchanged.
+* **One shape per operation.** `dispatch`'s 422 of a parameter and `check_body`'s 422 of the body read the same form and the same item,
+  so a client of an operation sees one shape whichever part of its request was wrong.
+* **Records:** an item is `16, op, template_off, template_len, 0, 0, 0, 0`; a refusal response is a response record (`3`) whose node is
+  -5. The refusal writers (`error_form`, `error_item`, the template's holes, `answer_refusal`, `check_body`) move to `src/refusals.cho`, a
+  third file of the module, so that `src/web.cho` stays under 2,000 lines; the derived schema is the document's, in `src/openapi.cho`.
+
+### 15.3 Held to (fixed before the code)
+
+* **Nothing changes without a form, or with a form that uses no new hole:** the 34 unit tests unchanged and passing; the served
+  documents of `users` and `users_pg` the committed ones byte for byte; the end-to-end suites (`tests/e2e.py` three ways,
+  `tests/guarded_e2e.py`, `tests/mounted_e2e.py`) passing; the four authority reports unchanged.
+* **Unit tests** in `tests/web_test.cho`: without a form, the 415 (no `Content-Type`, `text/plain`, `application/jsonx`), the 400 and the
+  422 of `examples/users`' `NewUser` with four errors, compared with the bytes that example answers (the README's session), and good
+  bodies (parameters in the type, its case, an empty optional body) with their slots; with a form, the same three refusals with
+  `${status}`, `${errors}` and an item, an operation's own form and item against the API's and the built-in item, a key with a quote
+  escaped in a pointer, a message said twice; a parameter refusal and a body refusal of one operation in one shape; `${status}` and an
+  empty `${errors}` in the 404, the 405 and `guard`'s 401; what `form_takes` takes and refuses; the document of `respond_refusal` with a
+  form (every kind of value above) and without one (the problem response), derived by hand.
+* **On a socket:** a small example, `examples/formed` (`/notes`: a body and a path parameter, in one operation), run twice, with its form
+  and without (`formed <port> plain`), and `tests/formed_e2e.py`: the bad JSON, a body with several errors, a wrong `Content-Type` and a
+  parameter refusal in the declared shape, and the same requests as problem+json without it; every answer conforming to the served
+  document; the document valid OpenAPI 3.1; Schemathesis from it, both ways. Its authority report pinned
+  (`docs/authority-formed.json`) and the suite in CI.
+* **Mutants** of the new code, each caught by a unit test and listed in §15.5.
+
+### 15.4 Not in it
+
+The 413 (above); a body that is not JSON (`check_body` is for a JSON body; a form's template is JSON); an error's count beyond the
+ones listed (problem+json's `count`; a form has no hole for it); a form for `respond_error`, which keeps documenting the `Error`
+component as it did; checking that what a handler answers in the form (its own 404, say) is what the document says, which stays the
+contract test's job.
+
+### 15.5 As built, and what was shown
+
+* `check_body`, `error_item`, `form_takes` and the holes in `src/refusals.cho` (406 lines), with `error_form`, `form_of` and
+  `answer_refusal`, which moved there from `src/web.cho` (1,765 lines now); `respond_refusal` in `src/web.cho`; the derived schema
+  (`refusal_schema`, `derive`) in `src/openapi.cho`. `dispatch`'s 422 in a form is written from a list of (pointer, code) now, the same
+  list `check_body` makes from `schema.pointer`, so the sentence and `${errors}` come from one place. `scripts/publish.sh` joins the
+  three files; the store is republished.
+* **Nothing changed without a form:** the 34 unit tests before this pass unchanged; `tests/e2e.py` (35 tests, 8 skipped without
+  PostgreSQL; Schemathesis 663 cases), the same with `USERS_PG=1` (35; 608) and with a pool of 2 (35; 669), against a throwaway
+  PostgreSQL 16; `tests/guarded_e2e.py` (9) and `tests/mounted_e2e.py` (7; 515) pass; the served documents of `users` and `users_pg` are
+  the committed ones byte for byte (`tests/e2e.py` compares them); the five authority reports are unchanged.
+* **Unit tests, six new (40 in all):** `test_a_body_without_a_form_is_answered_as_before` (the 415 three ways, the 400, the README's 422
+  of four errors byte for byte, good bodies and their slots, an empty optional body, an empty required one, an operation with no body),
+  `test_a_body_is_refused_in_the_form_of_its_operation` (an operation's own form and item against the API's, every refusal with its
+  status and list, a pointer into an array and a key with a quote escaped), `test_a_parameter_and_a_body_refusal_of_one_operation_have_one_shape`
+  (and the 404 and 405 with their status and `[]`), `test_the_built_in_item_a_message_twice_and_the_status_of_guard`,
+  `test_what_a_form_and_an_item_may_be` (10 templates taken, 22 refused) and `test_a_refusal_is_documented_in_the_form_of_its_operation`
+  (every kind of value, a key with an escape, two statuses, an operation's own media type, and without a form the document of
+  `respond_problem` byte for byte). A `required` error is listed before the others of its object (`schema.validate`'s order), which the
+  first expectation written here had the other way.
+* **On a socket:** `examples/formed` and `tests/formed_e2e.py`, 11 tests, both copies; Schemathesis 496 and 550 cases in the last run,
+  none failing. **The served document is the contract:** with `respond_refusal` writing the problem response in spite of the form (a
+  mutant), five of its tests fail and Schemathesis fails on both operations. `docs/authority-formed.json` is pinned (the same report as
+  `mounted`'s: no file, no foreign symbol); CI runs the suite and the authority check.
+* **Mutants, 40, each caught by a unit test** (run by a script outside the repository, which counts a mutant caught when `cancho test` exits non-zero): the content type not checked,
+  `application/jsonx` taken, the type compared in its case, a body that does not parse not refused, the 400 without its byte,
+  validation ignored, a body's 422 problem+json in spite of a form, an empty optional body judged, its slots left, an operation with no
+  body judged, `${status}` not filled, `${errors}` always empty, the errors without commas, the declared item ignored, an operation's own
+  form and item not preferred, an item's message its code's name, a pointer not escaped, the message not escaped, the sentence cut after
+  its first error, a body error's pointer cut, a parameter error's pointer length lost, a parameter's errors not listed, `${status}`
+  inside a string taken, `${pointer}` in a form taken, an unknown `${...}` taken, a hole outside a string taken, a template that is not
+  JSON taken, a form without a message taken, an escaped quote read as the end of a string, a refusal without a form not the problem
+  response, one with a form documented as the problem response, the status's `const` not the response's, `additionalProperties` not
+  written, `required` left empty, a string with a hole documented as a `const`, the item of `${errors}` not described, the form's media
+  type not written, an array's length not pinned, a key written as escaped, a number's `const` not its text. Two survived the first run
+  (an unknown `${...}` in an item, and a bare `$` outside a string in a form that also has a message), each for want of a test; the
+  tests are in `test_what_a_form_and_an_item_may_be` now and both are caught.
+* **What it costs** was not measured: a refusal in a form scans the records for the form and the item; `check_body` on a good body is
+  the example's own work (`json.parse`, `schema.validate`) plus one scan of the records for the body's node.
+* **Not done:** `examples/users`, `users_pg` and `users_threads` still judge their bodies by hand (the same bytes); moving them is a
+  change to the benchmarked service and was left out of this slice.
+
