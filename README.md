@@ -43,7 +43,8 @@ contract (`examples/users` uses it; [`docs/design.md`](docs/design.md) §9). `we
 - The **cancho** compiler and checkouts of **cancho-schema** (and, for the PostgreSQL example, **cancho-pg**), at the revisions
   this repository's CI builds with (below). A package store records no hash of the `std` it was published with, so the compiler
   revision is part of the contract.
-- Rust, to build that compiler (its `rust-toolchain.toml` pins the toolchain).
+- `clang` 15 or newer and `cc`: the compiler is built from its committed seed with `clang` alone (`scripts/build-standalone.sh`, a few
+  minutes), and it builds a program with them.
 - To run the tests: `python3` and `pip install jsonschema openapi-spec-validator schemathesis`.
 
 ## Quick start
@@ -56,8 +57,9 @@ git clone https://github.com/alpibrusl/cancho
 git clone https://github.com/alpibrusl/cancho-schema
 git clone https://github.com/alpibrusl/cancho-web && cd cancho-web
 pin() { sed -n "s/^ *$1: *//p" .github/workflows/ci.yml; }
-(cd ../cancho && git checkout "$(pin CANCHO_REV)" && cargo build --release -p cancho)
-(cd ../cancho-schema && git checkout "$(pin SCHEMA_REV)")
+CANCHO_REV=$(pin CANCHO_REV) SCHEMA_REV=$(pin SCHEMA_REV)
+(cd ../cancho && git checkout "$CANCHO_REV" && sh scripts/build-standalone.sh --seed --rev "$CANCHO_REV" --out target/release)
+(cd ../cancho-schema && git checkout "$SCHEMA_REV")
 export CANCHO=$PWD/../cancho/target/release/cancho
 ```
 
@@ -370,7 +372,8 @@ Against the stronger yardsticks (a separate, slower run, [`docs/benchmarks.md`](
 On **two cores each** (two processes sharing a port, against FastAPI's two workers and Go on two cores) the gap with FastAPI
 narrows and does not close: 19-25x, against 23-27x on one core. One cancho process is 13-15x ahead of two FastAPI workers.
 
-One 4-vCPU VM, one run; repeats differ by about 5% (a create by up to 10%). **The first run, on a faster VM and before
+Every figure in this section was measured by 2026-10-08 with the compiler CI pinned then (cancho `a4572ea`), and was not re-measured
+when the pin moved (CI builds with `cb0d734b` now). One 4-vCPU VM, one run; repeats differ by about 5% (a create by up to 10%). **The first run, on a faster VM and before
 `web.dispatch`, had 128,972 on a read and 15-26x FastAPI**: FastAPI barely moved between the two VMs (5,216 and 4,921) and cancho did
 (0.65x), so a ratio against a Python program depends on the machine; both runs are in [`docs/benchmarks.md`](docs/benchmarks.md),
 with what each does and does not show. The page endpoint was 40,755 in the first comparison: the comparison is what found the two

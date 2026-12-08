@@ -166,8 +166,9 @@ table.fit.num thead th + th { text-align: right; }
 git clone https://github.com/alpibrusl/cancho-schema
 git clone https://github.com/alpibrusl/cancho-web &amp;&amp; cd cancho-web
 pin() { sed -n "s/^ *$1: *//p" .github/workflows/ci.yml; }
-(cd ../cancho &amp;&amp; git checkout "$(pin CANCHO_REV)" &amp;&amp; cargo build --release -p cancho)
-(cd ../cancho-schema &amp;&amp; git checkout "$(pin SCHEMA_REV)")
+CANCHO_REV=$(pin CANCHO_REV) SCHEMA_REV=$(pin SCHEMA_REV)
+(cd ../cancho &amp;&amp; git checkout "$CANCHO_REV" &amp;&amp; sh scripts/build-standalone.sh --seed --rev "$CANCHO_REV" --out target/release)
+(cd ../cancho-schema &amp;&amp; git checkout "$SCHEMA_REV")
 export CANCHO=$PWD/../cancho/target/release/cancho
 
 scripts/build.sh examples/users/users.cho build/users
