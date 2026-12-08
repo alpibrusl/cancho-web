@@ -10,7 +10,10 @@
 > Sections 1-2 are the FastAPI comparison; the Go and C comparison is
 > [below](#against-go-and-a-hand-written-c-server).
 >
-> **These are the tables of the first run.** The run of 2026-10-08, on the current code and a slower VM, and the two-core comparison are at
+> **Every number in this file was measured by 2026-10-08**, with the compiler CI pinned then (cancho `a4572ea` for the run of that day,
+> earlier ones for the first run); none was re-measured when the pin moved (CI builds with cancho `cb0d734b` now).
+>
+> **These are the tables of the first run.** The run of 2026-10-08, on that day's code and a slower VM, and the two-core comparison are at
 > [the end](#the-run-of-2026-10-08-and-what-changed-since-the-first); the README and the project page quote that run.
 
 ## What is compared
@@ -279,7 +282,7 @@ insert; no HTTP, no framework), transactions a second:
   would both slow down, and not by the same amount.
 * **Pool sizes** other than 10 for FastAPI, and a cancho service with more than one connection (which it could not
   have until the connection stopped blocking the loop; it can now: [below](#a-pool-in-one-process)).
-* **Go, Rust and Node** with a database; and the cost of TLS to PostgreSQL, which `cancho-pg` cannot do yet.
+* **Go, Rust and Node** with a database; and the cost of TLS to PostgreSQL: `cancho-pg` has it at the pinned revision (`pg.ssl`, `pool.secure`), and `users_pg` does not use it.
 
 ### Prepared statements
 
@@ -411,7 +414,7 @@ The client under this service, one connection against libpq and the Python clien
 
 The tables above are the first run. It was measured before `web.dispatch` and the schema changes, on a faster VM. Everything was run again, in one
 session (`benches/run.sh 3`), on the code of this branch and the VM of the section below. The equivalence gate passed for every implementation (the same 16
-requests and the same 84 more); FastAPI 0.142.4, uvicorn 0.53.0, uvloop 0.23.0, Go 1.24.7, the pinned cancho compiler. Same method as above: one core
+requests and the same 84 more); FastAPI 0.142.4, uvicorn 0.53.0, uvloop 0.23.0, Go 1.24.7, cancho `a4572ea` (the compiler CI pinned then). Same method as above: one core
 each, `kload` on cores 2 and 3, five seconds, three times, median.
 
 | requests a second, median of 3 | GET one user | GET a page of 20 | POST, invalid (422) | POST, create |

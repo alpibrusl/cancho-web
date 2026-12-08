@@ -1,0 +1,323 @@
+edition 5;
+
+// `mounted` -- an API under a path prefix and a page at the root, in one server: the example for `web.mount` (`docs/design.md` section 14).
+//
+//     mounted <port> [<prefix>]
+//
+// The API is declared without the prefix and mounted at the one given (`/api`, say); with none it is at the root and is the whole server.
+//
+//     GET  <prefix>/health          {"ok":true}
+//     GET  <prefix>/items?limit=    the first `limit` items of a fixed catalogue of three (`limit` 1..100, 10 if absent)
+//     GET  <prefix>/items/:id       one of them (`id` 1..99), or a 404
+//     GET  <prefix>/openapi.json    the document; its `servers` is the prefix
+//
+// Every other path is not the API's (`web.dispatch` answers `web.not_mine()`), and this program answers it as a static site would: `GET /`
+// is a page, anything else a plain-text 404. It refuses to start (exit status 2) with a prefix `web.mount` does not take.
+//
+// Authority (`cancho authority`): `net_in`, `conn_*`, `poll`, `clock`, `heap`, `args`, `err_write`; no `ffi`, no file.
+
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.io;
+import std.json;
+import std.vec;
+import http.server;
+import schema;
+import web;
+
+// A decimal number, or -1 for empty text, a non-digit, or more than 17 digits.
+fn number_of[&t](text: &t [byte]) -> [] int {
+    if len(text) == 0 || len(text) > 17 {
+        return 0 - 1;
+    }
+    var n = 0;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < 48 || c > 57 {
+            return 0 - 1;
+        }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, web.Api, buffer.Buffer) {
+    var s = schema.empty(heap);
+    let (s1, alive) = schema.new_bool(heap, s);
+    let (s2, health) = schema.new_object(heap, s1, true);
+    s = schema.add_field(heap, s2, health, "ok", alive, true);
+    let (s3, id) = schema.new_int(heap, s, 1, 99);
+    let (s4, name) = schema.new_string(heap, s3, 1, 64);
+    let (s5, item) = schema.new_object(heap, s4, true);
+    s = schema.add_field(heap, s5, item, "id", id, true);
+    s = schema.add_field(heap, s, item, "name", name, true);
+    let (s6, items) = schema.new_array(heap, s, item, 0, 100);
+    let (s7, page) = schema.new_object(heap, s6, true);
+    s = schema.add_field(heap, s7, page, "items", items, true);
+    let (s8, limit) = schema.new_int(heap, s, 1, 100);
+    let (s9, text) = schema.new_string(heap, s8, 0, schema.int_max());
+    let (s10, status) = schema.new_int(heap, s9, 100, 599);
+    let (s11, count) = schema.new_int(heap, s10, 0, schema.int_max());
+    let (s12, one) = schema.new_object(heap, s11, true);
+    s = schema.add_field(heap, s12, one, "pointer", text, true);
+    s = schema.add_field(heap, s, one, "code", text, true);
+    s = schema.add_field(heap, s, one, "detail", text, true);
+    let (s13, errors) = schema.new_array(heap, s, one, 0, schema.int_max());
+    let (s14, problem) = schema.new_object(heap, s13, true);
+    s = schema.add_field(heap, s14, problem, "type", text, true);
+    s = schema.add_field(heap, s, problem, "title", text, true);
+    s = schema.add_field(heap, s, problem, "status", status, true);
+    s = schema.add_field(heap, s, problem, "detail", text, false);
+    s = schema.add_field(heap, s, problem, "count", count, false);
+    s = schema.add_field(heap, s, problem, "errors", errors, false);
+
+    var api = web.empty(heap);
+    let (a1, op_health) = web.operation(heap, api, "GET", "/health", "health");
+    api = web.respond(heap, a1, op_health, 200, "alive", health);
+
+    let (a2, op_list) = web.operation(heap, api, "GET", "/items", "listItems");
+    api = web.query_param(heap, a2, op_list, "limit", limit, false);
+    borrow s as &dsr in {
+        api = web.default_int(heap, api, dsr, op_list, "limit", 10);
+    }
+    api = web.respond(heap, api, op_list, 200, "the first items", page);
+    api = web.respond_problem(heap, api, op_list, 422);
+
+    let (a3, op_get) = web.operation(heap, api, "GET", "/items/:id", "getItem");
+    api = web.path_param(heap, a3, op_get, "id", id);
+    api = web.respond(heap, api, op_get, 200, "the item", item);
+    api = web.respond_problem(heap, api, op_get, 404);
+    api = web.respond_problem(heap, api, op_get, 422);
+
+    let (a4, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
+    api = web.mount(heap, a4, prefix);
+
+    api = web.component(heap, api, "Item", item);
+    api = web.component(heap, api, "Page", page);
+    api = web.component(heap, api, "Problem", problem);
+
+    var doc = buffer.empty(heap, 16);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            buffer.drop(heap, doc);
+            doc = web.openapi(heap, ar, sr, "Items API", "1.0.0");
+        }
+    }
+    return (s, api, doc);
+}
+
+fn item_name(id: int) -> [] &static [byte] {
+    if id == 1 {
+        return "one";
+    }
+    if id == 2 {
+        return "two";
+    }
+    return "three";
+}
+
+fn put_item[&h](heap: &!h Heap, w: json.Writer, id: int) -> [heap] json.Writer {
+    var v = json.begin_object(heap, w);
+    v = json.put_key(heap, v, "id");
+    v = json.put_int(heap, v, id);
+    v = json.put_key(heap, v, "name");
+    v = json.put_string(heap, v, item_name(id));
+    return json.end_object(heap, v);
+}
+
+fn answer_json[&h](heap: &!h Heap, out: buffer.Buffer, w: json.Writer, keep: bool) -> [heap] buffer.Buffer {
+    let body = json.finish(w);
+    var answer = out;
+    borrow body as &bb in {
+        answer = server.reply(heap, answer, 200, buffer.bytes(bb), keep);
+    }
+    buffer.drop(heap, body);
+    return answer;
+}
+
+// What a static site would answer for a path that is not the API's: a page at `/`, a plain 404 for anything else.
+fn static_file[&h, &q, &t](heap: &!h Heap, request: &q [byte], table: &t [int], out: buffer.Buffer, keep: bool) -> [heap] buffer.Buffer {
+    if bytes.equal(http.method(request, table), "GET") && bytes.equal(http.path(request, table), "/") {
+        return server.reply_as(heap, out, 200, "text/html; charset=utf-8", "<!doctype html><title>home</title><p>A page that is not the API.</p>\n", keep, "");
+    }
+    return server.reply_as(heap, out, 404, "text/plain; charset=utf-8", "no such file\n", keep, "");
+}
+
+// One parsed request in, one response appended to `out`.
+fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, sc: &sc schema.Schema, doc: &d [byte], request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], limit_slot: int, out: buffer.Buffer) -> [heap] buffer.Buffer {
+    let keep = http.keeps_alive(table);
+    let (routed, id) = web.dispatch(heap, api, sc, request, table, params, args, scratch, out, keep);
+    if id == web.answered() {
+        return routed;
+    }
+    if id == web.not_mine() {
+        return static_file(heap, request, table, routed, keep);
+    }
+    if id == 1 {
+        return server.reply(heap, routed, 200, "{\"ok\":true}", keep);
+    }
+    if id == 2 {
+        var n = web.int_arg(args, limit_slot);
+        if n > 3 {
+            n = 3;
+        }
+        var w = json.writer(heap, 128);
+        w = json.begin_object(heap, w);
+        w = json.put_key(heap, w, "items");
+        w = json.begin_array(heap, w);
+        var i = 1;
+        while i <= n {
+            w = put_item(heap, w, i);
+            i = i + 1;
+        }
+        w = json.end_array(heap, w);
+        w = json.end_object(heap, w);
+        return answer_json(heap, routed, w, keep);
+    }
+    if id == 3 {
+        let item = web.int_arg(args, 0);
+        if item > 3 {
+            return server.reply_as(heap, routed, 404, "application/problem+json", "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such item\"}", keep, "");
+        }
+        return answer_json(heap, routed, put_item(heap, json.writer(heap, 64), item), keep);
+    }
+    return server.reply(heap, routed, 200, doc, keep);
+}
+
+fn run[&h, &k, &l, &i, &x](heap: &!h Heap, clock: &k Clock, listener: &!l Listener, con: &!i Io, port: int, prefix: &x [byte]) -> [heap, conn_accept, conn_read, conn_write, poll, clock, err_write] int {
+    match poller_new() {
+        Polling::Ok(p) => {
+            var srv = server.open(heap, p, listener, 16384, 0, 9);
+            let (sc, api, doc) = setup(heap, prefix);
+            var taken = true;
+            var limit_slot = 0;
+            borrow api as &ar in {
+                taken = bytes.equal(web.mounted(ar), prefix);
+                limit_slot = web.slot(ar, 2, "limit");
+            }
+            if !taken {
+                server.close(heap, srv);
+                buffer.drop(heap, doc);
+                web.drop(heap, api);
+                schema.drop(heap, sc);
+                return 2;
+            }
+            var line = buffer.append(heap, buffer.empty(heap, 64), "listening on ");
+            line = buffer.push_nat(heap, line, port);
+            line = buffer.push(heap, line, byte_of(10));
+            borrow line as &lb in {
+                io.error_all(con, buffer.bytes(lb));
+            }
+            buffer.drop(heap, line);
+            var widest = 1;
+            var wide = 2;
+            borrow api as &ar in {
+                if web.most_params(ar) > 1 {
+                    widest = web.most_params(ar);
+                }
+                wide = web.most_args(ar);
+            }
+            let params = box_slice(heap, 2 * widest, 0);
+            let args = box_slice(heap, wide, 0);
+            let scratch = box_slice(heap, 256, byte_of(0));
+            var out = buffer.empty(heap, 4096);
+            while true {
+                srv = server.wait(heap, srv, clock, listener, 1000);
+                var more = true;
+                while more {
+                    var slot = 0 - 1;
+                    borrow mut srv as &!sw in {
+                        slot = server.next(heap, sw);
+                    }
+                    if slot < 0 {
+                        more = false;
+                    } else {
+                        borrow mut out as &!ob in {
+                            buffer.clear(ob);
+                        }
+                        borrow srv as &sr in {
+                            borrow mut params as &!pw in {
+                                borrow mut args as &!aw in {
+                                    borrow mut scratch as &!cw in {
+                                        borrow api as &ar in {
+                                            borrow sc as &scr in {
+                                                borrow doc as &dr in {
+                                                    out = handle(heap, ar, scr, buffer.bytes(dr), server.head(sr), server.parsed(sr), contents(pw), contents(aw), contents(cw), limit_slot, out);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        borrow mut srv as &!sw in {
+                            borrow out as &ob in {
+                                server.respond(sw, buffer.bytes(ob));
+                            }
+                        }
+                    }
+                }
+            }
+            server.close(heap, srv);
+            buffer.drop(heap, out);
+            buffer.drop(heap, doc);
+            web.drop(heap, api);
+            schema.drop(heap, sc);
+            unbox_slice(heap, scratch);
+            unbox_slice(heap, args);
+            unbox_slice(heap, params);
+            return 0;
+        }
+        Polling::Failed(e) => {
+            return 4;
+        }
+    }
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(fs);
+    release(ffi);
+    var status = 2;
+    borrow args as &g in {
+        if arg_count(g) > 1 {
+            let port = number_of(arg(g, 1));
+            var prefix = arg(g, 0)[0..0];
+            if arg_count(g) > 2 {
+                prefix = arg(g, 2);
+            }
+            if port > 0 && port < 65536 {
+                status = 3;
+                borrow net as &nn in {
+                    match tcp_listen(nn, port, 1024, 0) {
+                        Listening::Ok(l) => {
+                            var listener = l;
+                            borrow mut listener as &!lh in {
+                                listener_nonblocking(lh);
+                                borrow mut heap as &!h in {
+                                    borrow mut io as &!i in {
+                                        borrow clock as &c in {
+                                            status = run(h, c, lh, i, port, prefix);
+                                        }
+                                    }
+                                }
+                            }
+                            listener_close(listener);
+                        }
+                        Listening::Failed(e) => {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(net);
+    release(clock);
+    release(args);
+    release(io);
+    release(heap);
+    return status;
+}

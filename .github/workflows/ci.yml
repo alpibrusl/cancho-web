@@ -9,9 +9,9 @@ env:
   # The two sibling checkouts the build reads packages from, and the compiler
   # that builds them. The locks in deps/ pin source hashes; these pin the
   # repositories (and the compiler, whose bundled `std` no lock records).
-  CANCHO_REV: 6d753f5890b471ee81996e2c266ba08733f9654f
-  SCHEMA_REV: 59a70285ff23af63a226bc56ff978feccb4cf8ca
-  PG_REV: f1b972fb519f16a9982146691e4a28ef3bc9d79d
+  CANCHO_REV: cb0d734b954596c0c5b3d7bc7018f100057a5e2a
+  SCHEMA_REV: ab15474b0974f96fc71595520774bd2f17a7e3b9
+  PG_REV: 9af7b9e8783517b4b3993581d06b6d8587f802c6
 
 jobs:
   test:
@@ -49,7 +49,8 @@ jobs:
       - name: Build cancho
         if: steps.compiler.outputs.cache-hit != 'true'
         working-directory: cancho
-        run: cargo build --release -p cancho
+        # cancho is built by cancho since its Rust was removed: from the committed seed, with clang (scripts/build-standalone.sh)
+        run: sh scripts/build-standalone.sh --seed --rev "$CANCHO_REV" --out target/release
 
       - name: Test tooling
         run: |
@@ -118,7 +119,7 @@ jobs:
           PGUSER: postgres
         run: |
           psql -d users_pg -q -v ON_ERROR_STOP=1 -f examples/users_pg/schema.sql
-          $CANCHO build --std ../cancho-pg/tools/pgen.cho ../cancho-pg/src/pg.cho -o /tmp/pgen
+          $CANCHO build --std "$GITHUB_WORKSPACE/cancho-pg/tools/pgen.cho" "$GITHUB_WORKSPACE/cancho-pg/src/pg.cho" -o /tmp/pgen
           /tmp/pgen 127.0.0.1 5432 postgres users_pg - examples/users_pg/queries.sql > /tmp/queries.cho
           diff /tmp/queries.cho examples/users_pg/queries.cho
 
@@ -129,11 +130,11 @@ jobs:
         env:
           CANCHO: ${{ github.workspace }}/cancho/target/release/cancho
         run: |
-          $CANCHO test tests/web_test.cho src/web.cho build/deps/*.cho --std
+          $CANCHO test tests/web_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO fmt --check examples src tests
 
       # What the users service can touch, as `cancho authority` reports it, is pinned in docs/authority.json: a new capability or foreign
-      # call is a red diff that only committing the new file makes green (scripts/check-authority.sh, which builds each example first). Pinned for users, guarded, users_pg and users_threads.
+      # call is a red diff that only committing the new file makes green (scripts/check-authority.sh, which builds each example first). Pinned for users, guarded, users_pg, users_threads and mounted.
       - name: The authority report is the committed one
         working-directory: web
         env:
@@ -146,6 +147,7 @@ jobs:
           EXAMPLE=guarded scripts/check-authority.sh
           EXAMPLE=users_pg scripts/check-authority.sh
           EXAMPLE=users_threads scripts/check-authority.sh
+          EXAMPLE=mounted scripts/check-authority.sh
 
       # `web.guard` and `web.log_line` on a real socket: examples/guarded (docs/design.md section 11).
       - name: The guarded example
@@ -157,7 +159,16 @@ jobs:
           PG_DIR: ${{ github.workspace }}/cancho-pg
         run: python3 tests/guarded_e2e.py
 
-      # `web` as a package: the committed store is what `src/web.cho` publishes.
+      # `web.mount` on a real socket: examples/mounted, the API under `/api` and a page at the root (docs/design.md section 14).
+      - name: The mounted example
+        working-directory: web
+        env:
+          CANCHO: ${{ github.workspace }}/cancho/target/release/cancho
+          CANCHO_DIR: ${{ github.workspace }}/cancho
+          SCHEMA_DIR: ${{ github.workspace }}/cancho-schema
+        run: python3 tests/mounted_e2e.py
+
+      # `web` as a package: the committed store is what `src/*.cho` publishes.
       - name: The package store is the published source
         working-directory: web
         env:

@@ -44,8 +44,8 @@ pub res struct Api {
     recs: vec.Vec[int],
     text: buffer.Buffer,
     ops: int,
-    // Two ints for each operation, in id order after a first pair that is not an operation (its second int is where the document's default security
-    // begins, a chain through field 7 of those records, or -1): where its record is in `recs`, and where its first parameter's is (-1 if
+    // Two ints for each operation, in id order after a first pair that is not an operation (its first int is the record of the prefix the API
+    // is mounted at, or -1, §14; its second where the document's default security begins, a chain through field 7 of those records, or -1): where its record is in `recs`, and where its first parameter's is (-1 if
     // it has none; the parameters of one operation are a chain through field 7 of their records). So that `dispatch`
     // reads the parameters of one operation and not the whole declaration.
     index: vec.Vec[int],
@@ -65,6 +65,8 @@ pub res struct Api {
 //   about:     11, kind (0 summary, 1 description), text_off, text_len, 0, 0, 0, 0
 //   form:      12, op (-1: the API's default), type_off, type_len, template_off, template_len, 0, 0      (§13)
 //   stream:    13, op, status, text_off, text_len, node (one event's schema, or -1), type_off, type_len  (§13)
+//   mount:     14, text_off, text_len, 0, 0, 0, 0, 0      (the prefix the API is served under, §14; the latest is `index[0]`)
+//   text default: 15, the parameter's record, text_off, text_len, 0, 0, 0, 0      (§12)
 // A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text.
 fn rec_width() -> [] int {
     return 8;
@@ -120,6 +122,10 @@ fn tag_form() -> [] int {
 
 fn tag_stream() -> [] int {
     return 13;
+}
+
+fn tag_mount() -> [] int {
+    return 14;
 }
 
 pub fn empty[&h](heap: &!h Heap) -> [heap] Api {
@@ -358,7 +364,7 @@ fn find_param[&a, &n](api: &a Api, op: int, name: &n [byte]) -> [] int {
 
 // A default is kept in the parameter record's `required` field, which is read as `== 1` for "required" everywhere:
 //   0 optional, no default      1 required      >= 2 an integer or flag default, zigzag-coded (2 + zig(v): 0, -1, 1, -2 ... are 0, 1, 2, 3 ...)
-//   <= -2 a text default: the record at index -2 - field has it (`text_default`: 12, the parameter's record, text_off, text_len)
+//   <= -2 a text default: the record at index -2 - field has it (`text_default`: 15, the parameter's record, text_off, text_len)
 // so a default is never required, and nothing had to be widened.
 fn zig(v: int) -> [] int {
     if v >= 0 {
@@ -376,7 +382,7 @@ fn unzig(z: int) -> [] int {
 }
 
 fn tag_text_default() -> [] int {
-    return 12;
+    return 15;
 }
 
 // Set the default of the optional parameter `name` of `op` to the integer or flag `value`, if the parameter can have it.
@@ -976,6 +982,100 @@ pub fn most_params[&a](api: &a Api) -> [] int {
 }
 
 // ---------------------------------------------------------------------
+// Mounting: the API served under a path prefix (`docs/design.md` §14)
+// ---------------------------------------------------------------------
+
+// Whether `prefix` can be a mount: empty, or `/` and segments of letters, digits, `-`, `.`, `_` and `~`, each one byte or more, none
+// `.` or `..`, separated by one `/`, with no `/` at the end.
+fn mountable[&p](prefix: &p [byte]) -> [] bool {
+    if len(prefix) == 0 {
+        return true;
+    }
+    if int_of(prefix[0]) != 47 {
+        return false;
+    }
+    var i = 1;
+    while i <= len(prefix) {
+        var stop = i;
+        while stop < len(prefix) && int_of(prefix[stop]) != 47 {
+            let c = int_of(prefix[stop]);
+            let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122;
+            let digit = c >= 48 && c <= 57;
+            if !letter && !digit && c != 45 && c != 46 && c != 95 && c != 126 {
+                return false;
+            }
+            stop = stop + 1;
+        }
+        let segment = prefix[i..stop];
+        if len(segment) == 0 || bytes.equal(segment, ".") || bytes.equal(segment, "..") {
+            return false;
+        }
+        i = stop + 1;
+    }
+    return true;
+}
+
+// Serve the API under `prefix` (`/api`): `dispatch` routes the rest of a path that begins with it and a `/` (`/api/items` is routed as
+// `/items`), answers `not_mine()` for any other path, and `openapi` writes the prefix as the document's `servers`. The operations stay
+// declared without it. Empty puts the API back at the root. A prefix that is not `/` and segments of letters, digits, `-`, `.`, `_`
+// and `~` (or that ends in `/`, or has an empty, `.` or `..` segment) is ignored: ask `mounted`.
+pub fn mount[&h, &p](heap: &!h Heap, a: Api, prefix: &p [byte]) -> [heap] Api {
+    if !mountable(prefix) {
+        return a;
+    }
+    let Api { router, recs, text, ops, index } = a;
+    if len(prefix) == 0 {
+        var ix = index;
+        borrow mut ix as &!iw in {
+            vec.set(iw, 0, 0 - 1);
+        }
+        return Api { router: router, recs: recs, text: text, ops: ops, index: ix };
+    }
+    let (t, off) = text_add(heap, text, prefix);
+    var here = 0;
+    borrow recs as &rr in {
+        here = vec.size(rr);
+    }
+    let rc = put_rec(heap, recs, tag_mount(), off, len(prefix), 0, 0, 0, 0, 0);
+    var ix = index;
+    borrow mut ix as &!iw in {
+        vec.set(iw, 0, here);
+    }
+    return Api { router: router, recs: rc, text: t, ops: ops, index: ix };
+}
+
+// The prefix the API is mounted at; empty for the root.
+pub fn mounted[&a](api: &a Api) -> [] &a [byte] {
+    let m = vec.get(api.index, 0);
+    if m < 0 {
+        return buffer.bytes(api.text)[0..0];
+    }
+    let at = vec.get(api.recs, m + 1);
+    return buffer.bytes(api.text)[at..at + vec.get(api.recs, m + 2)];
+}
+
+// Where the part of `path` that is routed begins: 0 for an API at the root, the prefix's length for a path that begins with the prefix and
+// a `/`, and -1 for a path that is not the API's (`/apix/items` and `/api` itself are not under `/api`). For a service that routes with
+// `find`: `find(api, method, path[at..len(path)], params)`.
+pub fn under[&a, &p](api: &a Api, path: &p [byte]) -> [] int {
+    let prefix = mounted(api);
+    let n = len(prefix);
+    if n == 0 {
+        return 0;
+    }
+    if len(path) <= n || int_of(path[n]) != 47 || !bytes.equal(path[0..n], prefix) {
+        return 0 - 1;
+    }
+    return n;
+}
+
+// What `dispatch` answers for a request whose path is not under the API's prefix: nothing is written to `out`, and the request is the
+// application's to answer (a static file, its own 404). An API that is not mounted never answers it.
+pub fn not_mine() -> [] int {
+    return 0 - 2;
+}
+
+// ---------------------------------------------------------------------
 // Dispatch: the parameters of a request, judged by the nodes that document them
 // ---------------------------------------------------------------------
 //
@@ -1192,7 +1292,9 @@ fn slot_value[&s, &t](sc: &s schema.Schema, node: int, text: &t [byte], from: in
 // Judge the parameter whose record is `i` (the `k`-th of its operation), writing its slot, and answer the code of what is wrong
 // with it, or 0. `operation` is the operation's own record (it has the route pattern, which says which capture a path
 // parameter is). Nothing here allocates.
-fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i: int, operation: int, request: &q [byte], table: &t [int], params: &p [int], query: &q [byte], args: &!g [int], scratch: &!x [byte], k: int) -> [] int {
+// `base` is where the routed path begins in `request` (the path's start, plus the prefix's length when the API is mounted): `params` are
+// offsets into the routed path.
+fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i: int, operation: int, request: &q [byte], table: &t [int], params: &p [int], base: int, query: &q [byte], args: &!g [int], scratch: &!x [byte], k: int) -> [] int {
     let place = rec(api, i, 2);
     let node = rec(api, i, 5);
     let name = text_of(api, rec(api, i, 3), rec(api, i, 4));
@@ -1204,8 +1306,8 @@ fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i:
         let c = capture_index(text_of(api, rec(api, operation, 1), rec(api, operation, 2)), name);
         if c >= 0 {
             found = true;
-            from = table[1] + params[2 * c];
-            to = table[1] + params[2 * c + 1];
+            from = base + params[2 * c];
+            to = base + params[2 * c + 1];
         }
     } else if place == 1 {
         let (qf, qt) = http.query_value(query, name);
@@ -1307,7 +1409,7 @@ fn next_unknown[&a, &q](api: &a Api, first: int, query: &q [byte], start: int) -
 // parameter that is required and absent, given twice, or not a value of its node, and one for each key of the query that the
 // operation did not declare (an operation that declares no query parameter ignores the query string). The common answer is
 // 0, and nothing here allocates.
-fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte]) -> [] int {
+fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte]) -> [] int {
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
     let first = vec.get(api.index, 2 * id + 1);
@@ -1316,7 +1418,7 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
     var k = 0;
     var i = first;
     while i >= 0 {
-        if check_param(api, sc, i, operation, request, table, params, query, args, scratch, k) != 0 && errors < most_counted() {
+        if check_param(api, sc, i, operation, request, table, params, base, query, args, scratch, k) != 0 && errors < most_counted() {
             errors = errors + 1;
         }
         if rec(api, i, 2) == 1 {
@@ -1341,7 +1443,7 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
 
 // `judge` again, for a request already known to break its declaration: the same errors, and the first `most_reported()` of them written
 // into a new buffer as the entries of a 422's `errors`. Answers the buffer and the count.
-fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
+fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
     var b = buffer.empty(heap, 256);
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
@@ -1351,7 +1453,7 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
     var k = 0;
     var i = first;
     while i >= 0 {
-        let code = check_param(api, sc, i, operation, request, table, params, query, args, scratch, k);
+        let code = check_param(api, sc, i, operation, request, table, params, base, query, args, scratch, k);
         if code != 0 && errors < most_counted() {
             if errors < most_reported() {
                 b = put_error(heap, b, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code, plain);
@@ -1430,18 +1532,27 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
 //     (`slot`, `int_arg`, `present`, ...). `out` is untouched.
 //   * `answered()`: `out` holds the whole answer, ready to send -- the 404 for no such path, the 405 with
 //     `Allow`, or the 422 listing what was wrong. The handler does not run.
+//   * `not_mine()`, only for an API that is `mount`ed: the path is not under its prefix. `out` is untouched; the request is the
+//     application's. Under the prefix, the rest of the path is what is routed (§14).
 //
 // `params` is the table `find` fills (`most_params` x 2 ints), `args` the table of values
 // (`most_args`), `scratch` room to decode one value (a path or query value longer than it is
 // `max_length`). All three are the caller's, allocated once.
 pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], out: buffer.Buffer, keep: bool) -> [heap] (buffer.Buffer, int) {
-    let id = route.find(api.router, http.method(request, table), http.path(request, table), params);
+    let path = http.path(request, table);
+    let at = under(api, path);
+    if at < 0 {
+        return (out, not_mine());
+    }
+    let routed = path[at..len(path)];
+    let base = table[1] + at;
+    let id = route.find(api.router, http.method(request, table), routed, params);
     if id == 0 - 1 {
         return (answer_refusal(heap, api, 0 - 1, out, 404, "Not Found", "no such route", keep, ""), answered());
     }
     if id == 0 - 2 {
         var extra = buffer.append(heap, buffer.empty(heap, 48), "Allow: ");
-        extra = route.allowed(heap, api.router, http.path(request, table), params, extra);
+        extra = route.allowed(heap, api.router, routed, params, extra);
         extra = buffer.append(heap, extra, "\r\n");
         var answer = out;
         borrow extra as &eb in {
@@ -1456,11 +1567,11 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
         buffer.drop(heap, extra);
         return (answer, answered());
     }
-    if judge(api, sc, id, request, table, params, args, scratch) == 0 {
+    if judge(api, sc, id, request, table, params, base, args, scratch) == 0 {
         return (out, id);
     }
     let formed = form_of(api, id) >= 0;
-    let (eb, count) = explain(heap, api, sc, id, request, table, params, args, scratch, formed);
+    let (eb, count) = explain(heap, api, sc, id, request, table, params, base, args, scratch, formed);
     var answer = out;
     borrow eb as &er in {
         if formed {
@@ -1472,6 +1583,219 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
     buffer.drop(heap, eb);
     return (answer, answered());
 }
+
+// ---------------------------------------------------------------------
+// Who may call, enforced (`docs/design.md` §11)
+// ---------------------------------------------------------------------
+//
+// `guard` is the check of the sentence the document already says: "a caller needs one of these
+// alternatives". It is called in the application's loop after `dispatch`, before the handler. The
+// credentials are data (`Tokens`: pairs of a scheme's name and a secret), because a verifier cannot
+// be a callback (§2). Anything richer than a table of secrets is the application's, with `bearer`
+// and the two writers below.
+
+// The secrets the service accepts, each belonging to one scheme (`bearer_scheme`'s name).
+pub res struct Tokens {
+    text: buffer.Buffer,
+    // Four ints per secret: where its scheme's name is in `text`, that name's length, where the secret is, its length.
+    ents: vec.Vec[int],
+}
+
+pub fn tokens_empty[&h](heap: &!h Heap) -> [heap] Tokens {
+    return Tokens { text: buffer.empty(heap, 64), ents: vec.empty(heap, 8, 0) };
+}
+
+pub fn tokens_drop[&h](heap: &!h Heap, t: Tokens) -> [heap] int {
+    let Tokens { text, ents } = t;
+    buffer.drop(heap, text);
+    vec.drop(heap, ents);
+    return 0;
+}
+
+// `secret` is accepted for the scheme called `scheme`. The same secret may be added for several schemes.
+pub fn token[&h, &s, &x](heap: &!h Heap, t: Tokens, scheme: &s [byte], secret: &x [byte]) -> [heap] Tokens {
+    let Tokens { text, ents } = t;
+    let (t1, scheme_at) = text_add(heap, text, scheme);
+    let (tx, secret_at) = text_add(heap, t1, secret);
+    var e = vec.push(heap, ents, scheme_at);
+    e = vec.push(heap, e, len(scheme));
+    e = vec.push(heap, e, secret_at);
+    e = vec.push(heap, e, len(secret));
+    return Tokens { text: tx, ents: e };
+}
+
+fn lower_byte(c: int) -> [] int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+// The secret of an `Authorization: Bearer <secret>` header, or an empty text if there is none, it is another scheme, or the
+// secret is empty. The word `Bearer` is case-insensitive and one or more spaces follow it (RFC 9110 §11.1). Trailing white space is not part of
+// the secret: `http.parse` has already taken it off the header's value (a trim here changed no test, so it was removed).
+pub fn bearer[&q, &t](request: &q [byte], table: &t [int]) -> [] &q [byte] {
+    let v = http.header(request, table, "authorization");
+    var at = 0;
+    if len(v) < 8 {
+        return v[0..0];
+    }
+    let word = "bearer";
+    while at < 6 {
+        if lower_byte(int_of(v[at])) != int_of(word[at]) {
+            return v[0..0];
+        }
+        at = at + 1;
+    }
+    if int_of(v[6]) != 32 {
+        return v[0..0];
+    }
+    while at < len(v) && int_of(v[at]) == 32 {
+        at = at + 1;
+    }
+    return v[at..len(v)];
+}
+
+// 401: no credential, or none that is known (`invalid`).
+pub fn unauthorized[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool, invalid: bool) -> [heap] buffer.Buffer {
+    if invalid {
+        return answer_problem_with(heap, out, 401, "Unauthorized", "the bearer token is not valid", keep, "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+    }
+    return answer_problem_with(heap, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
+}
+
+// `unauthorized` in the form of `op` (§13), for `guard`.
+fn refuse_unauthorized[&h, &a](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, keep: bool, invalid: bool) -> [heap] buffer.Buffer {
+    if invalid {
+        return answer_refusal(heap, api, op, out, 401, "Unauthorized", "the bearer token is not valid", keep, "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
+    }
+    return answer_refusal(heap, api, op, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
+}
+
+// 403: a known credential that does not open this operation.
+pub fn forbidden[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool) -> [heap] buffer.Buffer {
+    return answer_problem_with(heap, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n");
+}
+
+// Whether `name` is one of the schemes `op` lists.
+fn lists_scheme[&a, &n](api: &a Api, op: int, name: &n [byte]) -> [] bool {
+    var i = 0;
+    let n = requirements(api, op);
+    while i < n {
+        if bytes.equal(requirement(api, op, i), name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether two secrets are the same. Every byte of `x` is looked at whatever the outcome, with no branch on the data; this is not
+// a claim of constant time (the lengths differ, and the language does not promise it).
+fn same_secret[&a, &b](x: &a [byte], y: &b [byte]) -> [] bool {
+    var diff = 0;
+    if len(x) != len(y) {
+        diff = 1;
+    }
+    var i = 0;
+    var j = 0;
+    while i < len(x) {
+        var other = 0;
+        if len(y) > 0 {
+            other = int_of(y[j]);
+            j = j + 1;
+            if j == len(y) {
+                j = 0;
+            }
+        }
+        diff = diff + (int_of(x[i]) ^ other);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// The first operation after `after` (start with 0) that the document says nothing about who may call: documented, not declared open
+// (`no_auth`), and with no alternative of its own or by default. 0 when there is none. `guard` lets such an operation through, as the
+// document says; a service that would rather fail closed asks this at start-up and refuses to run while it answers anything but 0 (the
+// internal routes, such as the document itself, are not asked about: they are not part of the contract). A service that uses no security
+// at all has every operation undecided, so ask it only of one that declares some.
+pub fn next_undecided[&a](api: &a Api, after: int) -> [] int {
+    var op = after + 1;
+    if op < 1 {
+        op = 1;
+    }
+    while op <= api.ops {
+        if rec(api, op_at(api, op), 6) == 1 && !is_open(api, op) && requirements(api, op) == 0 {
+            return op;
+        }
+        op = op + 1;
+    }
+    return 0;
+}
+
+// Let a request through to the handler of `op`, or answer it. The answer is (`out`, true) for a request that may go on, and the
+// 401 or 403 appended to `out` with false for one that may not. An operation the document lists no alternative for is open, as the
+// document says. See §11.3 for what each answer means.
+pub fn guard[&h, &r, &k, &q, &t](heap: &!h Heap, api: &r Api, tokens: &k Tokens, request: &q [byte], table: &t [int], op: int, out: buffer.Buffer, keep: bool) -> [heap] (buffer.Buffer, bool) {
+    if requirements(api, op) == 0 {
+        return (out, true);
+    }
+    let secret = bearer(request, table);
+    if len(secret) == 0 {
+        return (refuse_unauthorized(heap, api, op, out, keep, false), false);
+    }
+    var matched = false;
+    var allowed = false;
+    var i = 0;
+    while i < vec.size(tokens.ents) {
+        let at = vec.get(tokens.ents, i);
+        let n = vec.get(tokens.ents, i + 1);
+        let sat = vec.get(tokens.ents, i + 2);
+        let sn = vec.get(tokens.ents, i + 3);
+        let mine = same_secret(secret, buffer.bytes(tokens.text)[sat..sat + sn]);
+        if mine {
+            matched = true;
+            if lists_scheme(api, op, buffer.bytes(tokens.text)[at..at + n]) {
+                allowed = true;
+            }
+        }
+        i = i + 4;
+    }
+    if allowed {
+        return (out, true);
+    }
+    if matched {
+        return (answer_refusal(heap, api, op, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n"), false);
+    }
+    return (refuse_unauthorized(heap, api, op, out, keep, true), false);
+}
+
+// One access-log line: `METHOD path status milliseconds` and a newline. `response` is what was answered (its status line is
+// read); the query string is left out because it is where secrets get put; the path is cut at 200 bytes. The application writes the
+// line (`err_write`) and times the request (`Clock`), so both stay in its own signature.
+pub fn log_line[&h, &q, &t, &r](heap: &!h Heap, request: &q [byte], table: &t [int], response: &r [byte], millis: int) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, 96), http.method(request, table));
+    b = buffer.append(heap, b, " ");
+    let path = http.path(request, table);
+    if len(path) > 200 {
+        b = buffer.append(heap, b, path[0..200]);
+    } else {
+        b = buffer.append(heap, b, path);
+    }
+    b = buffer.append(heap, b, " ");
+    var status = 0;
+    if len(response) >= 12 {
+        status = (int_of(response[9]) - 48) * 100 + (int_of(response[10]) - 48) * 10 + (int_of(response[11]) - 48);
+    }
+    b = buffer.push_nat(heap, b, status);
+    b = buffer.append(heap, b, " ");
+    b = buffer.push_nat(heap, b, millis);
+    return buffer.append(heap, b, "ms\n");
+}
+
+// The OpenAPI document of what was declared (`web.openapi`), and the reading of the records that writing it and `dispatch` share.
+// The other half of the module `web` (`src/web.cho`): one module, two files (cancho `docs/modules.md` section 3.2).
+// Its imports are the module's, written once, in `src/web.cho`.
 
 // ---------------------------------------------------------------------
 // The OpenAPI document
@@ -1962,6 +2286,16 @@ pub fn openapi[&h, &a, &s, &t, &v](heap: &!h Heap, api: &a Api, sc: &s schema.Sc
         ab = ab + rec_width();
     }
     w = json.end_object(heap, w);
+    // A mounted API is where its prefix says (`docs/design.md` §14): each path is appended to the server's URL, `/api` + `/items`.
+    if len(mounted(api)) > 0 {
+        w = json.put_key(heap, w, "servers");
+        w = json.begin_array(heap, w);
+        w = json.begin_object(heap, w);
+        w = json.put_key(heap, w, "url");
+        w = json.put_string(heap, w, mounted(api));
+        w = json.end_object(heap, w);
+        w = json.end_array(heap, w);
+    }
     if has_tag(api, tag_default()) {
         w = json.put_key(heap, w, "security");
         w = json.begin_array(heap, w);
@@ -2028,213 +2362,4 @@ pub fn openapi[&h, &a, &s, &t, &v](heap: &!h Heap, api: &a Api, sc: &s schema.Sc
     w = json.end_object(heap, w);
     w = json.end_object(heap, w);
     return json.finish(w);
-}
-
-// ---------------------------------------------------------------------
-// Who may call, enforced (`docs/design.md` §11)
-// ---------------------------------------------------------------------
-//
-// `guard` is the check of the sentence the document already says: "a caller needs one of these
-// alternatives". It is called in the application's loop after `dispatch`, before the handler. The
-// credentials are data (`Tokens`: pairs of a scheme's name and a secret), because a verifier cannot
-// be a callback (§2). Anything richer than a table of secrets is the application's, with `bearer`
-// and the two writers below.
-
-// The secrets the service accepts, each belonging to one scheme (`bearer_scheme`'s name).
-pub res struct Tokens {
-    text: buffer.Buffer,
-    // Four ints per secret: where its scheme's name is in `text`, that name's length, where the secret is, its length.
-    ents: vec.Vec[int],
-}
-
-pub fn tokens_empty[&h](heap: &!h Heap) -> [heap] Tokens {
-    return Tokens { text: buffer.empty(heap, 64), ents: vec.empty(heap, 8, 0) };
-}
-
-pub fn tokens_drop[&h](heap: &!h Heap, t: Tokens) -> [heap] int {
-    let Tokens { text, ents } = t;
-    buffer.drop(heap, text);
-    vec.drop(heap, ents);
-    return 0;
-}
-
-// `secret` is accepted for the scheme called `scheme`. The same secret may be added for several schemes.
-pub fn token[&h, &s, &x](heap: &!h Heap, t: Tokens, scheme: &s [byte], secret: &x [byte]) -> [heap] Tokens {
-    let Tokens { text, ents } = t;
-    let (t1, scheme_at) = text_add(heap, text, scheme);
-    let (tx, secret_at) = text_add(heap, t1, secret);
-    var e = vec.push(heap, ents, scheme_at);
-    e = vec.push(heap, e, len(scheme));
-    e = vec.push(heap, e, secret_at);
-    e = vec.push(heap, e, len(secret));
-    return Tokens { text: tx, ents: e };
-}
-
-fn lower_byte(c: int) -> [] int {
-    if c >= 65 && c <= 90 {
-        return c + 32;
-    }
-    return c;
-}
-
-// The secret of an `Authorization: Bearer <secret>` header, or an empty text if there is none, it is another scheme, or the
-// secret is empty. The word `Bearer` is case-insensitive and one or more spaces follow it (RFC 9110 §11.1). Trailing white space is not part of
-// the secret: `http.parse` has already taken it off the header's value (a trim here changed no test, so it was removed).
-pub fn bearer[&q, &t](request: &q [byte], table: &t [int]) -> [] &q [byte] {
-    let v = http.header(request, table, "authorization");
-    var at = 0;
-    if len(v) < 8 {
-        return v[0..0];
-    }
-    let word = "bearer";
-    while at < 6 {
-        if lower_byte(int_of(v[at])) != int_of(word[at]) {
-            return v[0..0];
-        }
-        at = at + 1;
-    }
-    if int_of(v[6]) != 32 {
-        return v[0..0];
-    }
-    while at < len(v) && int_of(v[at]) == 32 {
-        at = at + 1;
-    }
-    return v[at..len(v)];
-}
-
-// 401: no credential, or none that is known (`invalid`).
-pub fn unauthorized[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool, invalid: bool) -> [heap] buffer.Buffer {
-    if invalid {
-        return answer_problem_with(heap, out, 401, "Unauthorized", "the bearer token is not valid", keep, "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
-    }
-    return answer_problem_with(heap, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
-}
-
-// `unauthorized` in the form of `op` (§13), for `guard`.
-fn refuse_unauthorized[&h, &a](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, keep: bool, invalid: bool) -> [heap] buffer.Buffer {
-    if invalid {
-        return answer_refusal(heap, api, op, out, 401, "Unauthorized", "the bearer token is not valid", keep, "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n");
-    }
-    return answer_refusal(heap, api, op, out, 401, "Unauthorized", "send Authorization: Bearer <token>", keep, "WWW-Authenticate: Bearer\r\n");
-}
-
-// 403: a known credential that does not open this operation.
-pub fn forbidden[&h](heap: &!h Heap, out: buffer.Buffer, keep: bool) -> [heap] buffer.Buffer {
-    return answer_problem_with(heap, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n");
-}
-
-// Whether `name` is one of the schemes `op` lists.
-fn lists_scheme[&a, &n](api: &a Api, op: int, name: &n [byte]) -> [] bool {
-    var i = 0;
-    let n = requirements(api, op);
-    while i < n {
-        if bytes.equal(requirement(api, op, i), name) {
-            return true;
-        }
-        i = i + 1;
-    }
-    return false;
-}
-
-// Whether two secrets are the same. Every byte of `x` is looked at whatever the outcome, with no branch on the data; this is not
-// a claim of constant time (the lengths differ, and the language does not promise it).
-fn same_secret[&a, &b](x: &a [byte], y: &b [byte]) -> [] bool {
-    var diff = 0;
-    if len(x) != len(y) {
-        diff = 1;
-    }
-    var i = 0;
-    var j = 0;
-    while i < len(x) {
-        var other = 0;
-        if len(y) > 0 {
-            other = int_of(y[j]);
-            j = j + 1;
-            if j == len(y) {
-                j = 0;
-            }
-        }
-        diff = diff + (int_of(x[i]) ^ other);
-        i = i + 1;
-    }
-    return diff == 0;
-}
-
-// The first operation after `after` (start with 0) that the document says nothing about who may call: documented, not declared open
-// (`no_auth`), and with no alternative of its own or by default. 0 when there is none. `guard` lets such an operation through, as the
-// document says; a service that would rather fail closed asks this at start-up and refuses to run while it answers anything but 0 (the
-// internal routes, such as the document itself, are not asked about: they are not part of the contract). A service that uses no security
-// at all has every operation undecided, so ask it only of one that declares some.
-pub fn next_undecided[&a](api: &a Api, after: int) -> [] int {
-    var op = after + 1;
-    if op < 1 {
-        op = 1;
-    }
-    while op <= api.ops {
-        if rec(api, op_at(api, op), 6) == 1 && !is_open(api, op) && requirements(api, op) == 0 {
-            return op;
-        }
-        op = op + 1;
-    }
-    return 0;
-}
-
-// Let a request through to the handler of `op`, or answer it. The answer is (`out`, true) for a request that may go on, and the
-// 401 or 403 appended to `out` with false for one that may not. An operation the document lists no alternative for is open, as the
-// document says. See §11.3 for what each answer means.
-pub fn guard[&h, &r, &k, &q, &t](heap: &!h Heap, api: &r Api, tokens: &k Tokens, request: &q [byte], table: &t [int], op: int, out: buffer.Buffer, keep: bool) -> [heap] (buffer.Buffer, bool) {
-    if requirements(api, op) == 0 {
-        return (out, true);
-    }
-    let secret = bearer(request, table);
-    if len(secret) == 0 {
-        return (refuse_unauthorized(heap, api, op, out, keep, false), false);
-    }
-    var matched = false;
-    var allowed = false;
-    var i = 0;
-    while i < vec.size(tokens.ents) {
-        let at = vec.get(tokens.ents, i);
-        let n = vec.get(tokens.ents, i + 1);
-        let sat = vec.get(tokens.ents, i + 2);
-        let sn = vec.get(tokens.ents, i + 3);
-        let mine = same_secret(secret, buffer.bytes(tokens.text)[sat..sat + sn]);
-        if mine {
-            matched = true;
-            if lists_scheme(api, op, buffer.bytes(tokens.text)[at..at + n]) {
-                allowed = true;
-            }
-        }
-        i = i + 4;
-    }
-    if allowed {
-        return (out, true);
-    }
-    if matched {
-        return (answer_refusal(heap, api, op, out, 403, "Forbidden", "this token may not call this operation", keep, "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n"), false);
-    }
-    return (refuse_unauthorized(heap, api, op, out, keep, true), false);
-}
-
-// One access-log line: `METHOD path status milliseconds` and a newline. `response` is what was answered (its status line is
-// read); the query string is left out because it is where secrets get put; the path is cut at 200 bytes. The application writes the
-// line (`err_write`) and times the request (`Clock`), so both stay in its own signature.
-pub fn log_line[&h, &q, &t, &r](heap: &!h Heap, request: &q [byte], table: &t [int], response: &r [byte], millis: int) -> [heap] buffer.Buffer {
-    var b = buffer.append(heap, buffer.empty(heap, 96), http.method(request, table));
-    b = buffer.append(heap, b, " ");
-    let path = http.path(request, table);
-    if len(path) > 200 {
-        b = buffer.append(heap, b, path[0..200]);
-    } else {
-        b = buffer.append(heap, b, path);
-    }
-    b = buffer.append(heap, b, " ");
-    var status = 0;
-    if len(response) >= 12 {
-        status = (int_of(response[9]) - 48) * 100 + (int_of(response[10]) - 48) * 10 + (int_of(response[11]) - 48);
-    }
-    b = buffer.push_nat(heap, b, status);
-    b = buffer.append(heap, b, " ");
-    b = buffer.push_nat(heap, b, millis);
-    return buffer.append(heap, b, "ms\n");
 }

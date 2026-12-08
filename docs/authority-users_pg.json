@@ -51,7 +51,8 @@
     {
       "name": "fs_read",
       "argument": "/dev/urandom",
-      "bounded": true
+      "bounded": true,
+      "confinement": "lexical"
     },
     {
       "name": "heap",

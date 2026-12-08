@@ -306,14 +306,15 @@ let id_value = web.int_arg(args, id_slot);   // valid, 1..99</code></pre>
 git clone https://github.com/alpibrusl/cancho-schema
 git clone https://github.com/alpibrusl/cancho-web &amp;&amp; cd cancho-web
 pin() {{ sed -n "s/^ *$1: *//p" .github/workflows/ci.yml; }}
-(cd ../cancho &amp;&amp; git checkout "$(pin CANCHO_REV)" &amp;&amp; cargo build --release -p cancho)
-(cd ../cancho-schema &amp;&amp; git checkout "$(pin SCHEMA_REV)")
+CANCHO_REV=$(pin CANCHO_REV) SCHEMA_REV=$(pin SCHEMA_REV)
+(cd ../cancho &amp;&amp; git checkout "$CANCHO_REV" &amp;&amp; sh scripts/build-standalone.sh --seed --rev "$CANCHO_REV" --out target/release)
+(cd ../cancho-schema &amp;&amp; git checkout "$SCHEMA_REV")
 export CANCHO=$PWD/../cancho/target/release/cancho
 
 scripts/build.sh examples/users/users.cho build/users
 build/users 8080 &amp;
 curl -s -XPOST -H 'Content-Type: application/json' -d '{{"name":"Ada","age":36}}' localhost:8080/users</code></pre>
-  <p class="note">Building needs Rust (the compiler pins its own toolchain). The packages are fetched and checked against <code>deps/*.lock</code> by hash every time. <a href="examples.html#run">The examples page</a> goes further; the <a href="{REPO}#readme">README</a> has the rest.</p>
+  <p class="note">Building needs <code>clang</code> 15 or newer: the compiler is built from its committed seed with it, in a few minutes. The packages are fetched and checked against <code>deps/*.lock</code> by hash every time. <a href="examples.html#run">The examples page</a> goes further; the <a href="{REPO}#readme">README</a> has the rest.</p>
 </section>
 
 <aside class="status" id="status">
@@ -357,8 +358,9 @@ examples = head(
 git clone https://github.com/alpibrusl/cancho-schema
 git clone https://github.com/alpibrusl/cancho-web &amp;&amp; cd cancho-web
 pin() { sed -n "s/^ *$1: *//p" .github/workflows/ci.yml; }
-(cd ../cancho &amp;&amp; git checkout "$(pin CANCHO_REV)" &amp;&amp; cargo build --release -p cancho)
-(cd ../cancho-schema &amp;&amp; git checkout "$(pin SCHEMA_REV)")
+CANCHO_REV=$(pin CANCHO_REV) SCHEMA_REV=$(pin SCHEMA_REV)
+(cd ../cancho &amp;&amp; git checkout "$CANCHO_REV" &amp;&amp; sh scripts/build-standalone.sh --seed --rev "$CANCHO_REV" --out target/release)
+(cd ../cancho-schema &amp;&amp; git checkout "$SCHEMA_REV")
 export CANCHO=$PWD/../cancho/target/release/cancho
 
 scripts/build.sh examples/users/users.cho build/users
