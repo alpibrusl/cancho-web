@@ -26,6 +26,8 @@ so a change to the API is a change to a file). `web.dispatch` judges a request's
 schema nodes that document them *before* the handler runs, so the handler is not reached for a request that breaks the
 contract (`examples/users` uses it; [`docs/design.md`](docs/design.md) §9). `web.guard` enforces what the document says about who may call (bearer tokens held as data; [`docs/design.md`](docs/design.md) §11,
 `examples/guarded`). A parameter's default is declared once and lands in the slot and in the document ([`docs/design.md`](docs/design.md) §12).
+An API can be served under a path prefix chosen at start-up, beside whatever else the server serves ([`docs/design.md`](docs/design.md) §14,
+`examples/mounted`).
 
 ## What you get
 
@@ -34,6 +36,8 @@ contract (`examples/users` uses it; [`docs/design.md`](docs/design.md) §9). `we
 * **Every error at once.** A body that breaks the rules gets all of its errors, each with its JSON Pointer, as RFC 9457 `application/problem+json`. No coercion.
 * **A contract that is a file.** The served document is byte for byte the checked-in `openapi.json`, and Schemathesis generates requests from it.
 * **Who may call, declared and enforced.** Bearer schemes, `require` and `no_auth` are written to the document and can be read back, and `web.guard` checks a request against them: 401, 403, or through. The tokens are data, not a callback.
+* **Under a prefix, beside a site.** `web.mount(heap, api, "/api")` serves the API, declared without the prefix, under `/api/`; `dispatch`
+  answers `web.not_mine()` for every other path, so the same server can serve its pages, and the document's `servers` says `/api`.
 * **A package.** `web` is published as a store, so a project names it in `cancho.toml` instead of copying a file.
 * **Fast, measured.** 14-18x FastAPI and 1.3-1.4x Go `net/http` on one core, 19-25x FastAPI's two workers on two; ahead of a hand-written C server on a read and a page, 6-11% behind it on the rest ([benchmarks](#benchmarks)).
 * **PostgreSQL**, optionally, with a pool: the same API, the same tests, the same document.
@@ -106,7 +110,8 @@ clones them beside this one.
 ## Examples
 
 Three runnable services, all held to their own OpenAPI document by the end-to-end tests: `examples/users` (the CRUD API below),
-`examples/users_pg` (the same API on PostgreSQL) and `examples/users_threads` (the same loop in two threads of one process).
+`examples/users_pg` (the same API on PostgreSQL) and `examples/users_threads` (the same loop in two threads of one process). Two smaller
+ones show one feature each: `examples/guarded` (who may call) and `examples/mounted` (an API under a prefix beside a page).
 
 ### A session
 
@@ -288,12 +293,25 @@ layer supplies `web.log_line` (`METHOD path status milliseconds`, the query stri
 leaves a request id, CORS and rate limiting to the application (§11.5 says why). `web.next_undecided(api, after)` lists the documented operations nobody decided about, so a service can refuse to start with one (`examples/guarded` does). A gated read costs the same in an API of 6 and of 2,000 operations (`benches/guard_scale.sh`, design §11.13). `examples/guarded` runs it;
 `tests/guarded_e2e.py` holds it to its own document; its authority report is pinned in `docs/authority-guarded.json`.
 
+An API is served under a path prefix by mounting it, once, at start-up: `api = web.mount(heap, api, "/api")`. The operations stay
+declared without it (`/items`), `dispatch` routes the rest of a path that begins with `/api/` (the 404, 405 and 422 are what they would
+be at the root) and answers `web.not_mine()` for any other path (`/`, `/items`, `/apix/items`, `/api` itself), writing nothing, so the
+application answers it:
+
+    let (routed, id) = web.dispatch(heap, api, sc, request, table, params, args, scratch, out, keep);
+    if id == web.answered() { return routed; }
+    if id == web.not_mine() { return static_file(heap, request, table, routed, keep); }   // the application's
+
+The document says `"servers":[{"url":"/api"}]`, which OpenAPI 3.1 reads as "append each path to `/api`". A prefix is `/` and segments of
+letters, digits, `-`, `.`, `_`, `~`; anything else is ignored and `web.mounted(api)` says what took. `web.under(api, path)` is where the
+routed part of a path begins (-1: not the API's), for a service that routes with `web.find` (`docs/design.md` §14, `examples/mounted`).
+
 A request header is `web.header_param(heap, api, op, "Idempotency-Key", node, false)`; a plain-text answer is
 `web.respond_text`; `web.optional_body` is a body that may be left out; words are `web.summary`, `web.describe` (an operation), `web.describe_param` (a parameter by
 name) and `web.about` (the document). None of them changes what is routed.
 
 `web` is also a package, so a project does not copy it: `scripts/publish.sh` writes the store
-[`.cancho-vcs`](.cancho-vcs) from `src/web.cho`, with `cancho-schema` recorded as its requirement, and a project's
+[`.cancho-vcs`](.cancho-vcs) from `src/web.cho` and `src/openapi.cho` (one module, published as one source), with `cancho-schema` recorded as its requirement, and a project's
 `cancho.toml` names it (`[dependencies.web]`, `git`, a `rev` that has the store, `path = ".cancho-vcs"`; the project
 names `cancho-schema` too, to import it). CI checks that the committed store is what the source publishes
 (`scripts/publish.sh --check`).
@@ -337,10 +355,12 @@ The real binary on a real socket, a real HTTP client, and:
   validation edge cases (every error with its pointer, no coercion, `150.0`).
 
 ```
-cancho test tests/web_test.cho src/web.cho build/deps/*.cho --std   # `web` unit tests (after a build has fetched build/deps)
+cancho test tests/web_test.cho src/*.cho build/deps/*.cho --std     # `web` unit tests (after a build has fetched build/deps)
+python3 tests/guarded_e2e.py      # examples/guarded on a socket: 401, 403, the access log
+python3 tests/mounted_e2e.py      # examples/mounted on a socket: the API under /api, the rest the application's, Schemathesis
 benches/check.sh                  # the Go and C implementations still do the same work (seconds)
 scripts/check-authority.sh        # what the service can touch (`cancho authority`) is the pinned docs/authority.json
-EXAMPLE=users_pg scripts/check-authority.sh   # likewise for users_pg, users_threads, guarded (docs/authority-<name>.json)
+EXAMPLE=users_pg scripts/check-authority.sh   # likewise for users_pg, users_threads, guarded, mounted (docs/authority-<name>.json)
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds the pinned compiler and
@@ -382,17 +402,19 @@ causes, one in the example and one in cancho's `std.buffer`, both fixed.
 ## Layout
 
 ```
-src/web.cho                the declaration layer: operations, parameters, bodies, responses -> router + OpenAPI
+src/web.cho                the declaration layer: operations, parameters, bodies, responses -> router; dispatch, mount, guard
+src/openapi.cho            the rest of the module `web`: the OpenAPI document written from the same declaration
 examples/users/users.cho   the service: schemas, the declared API, handlers, store, the loop
 examples/users/openapi.json  the contract as a file, checked against what the service serves
 scripts/build.sh          fetch + verify the locked packages, then build
 scripts/check-authority.sh  the service's `cancho authority` report against docs/authority.json (CI fails when it changes)
 docs/authority.json       what the users service can touch, as last approved: effects, bounds, foreign symbols
-docs/authority-*.json     the same for guarded, users_pg (it adds `net_out` and `fs_read("/dev/urandom")`: the database and a login nonce) and
-                          users_threads (it adds `conc`); none has a foreign symbol
+docs/authority-*.json     the same for guarded, mounted, users_pg (it adds `net_out` and `fs_read("/dev/urandom")`: the database and a login
+                          nonce) and users_threads (it adds `conc`); none has a foreign symbol
 deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
 examples/guarded/         `web.guard` and `web.log_line` on a socket; tests/guarded_e2e.py holds it to its document
+examples/mounted/         `web.mount`: the API under a prefix and a page at the root; tests/mounted_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work

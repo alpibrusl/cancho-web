@@ -1299,3 +1299,175 @@ fn test_a_chunk_and_the_head_of_a_stream[&h](heap: &!h Heap) -> [heap] int {
     buffer.drop(heap, h2);
     return 0;
 }
+
+// The API of the dispatch tests, mounted at `/api` (`docs/design.md` §14).
+fn mounted_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    let (api, s) = dispatch_api(heap);
+    return (web.mount(heap, api, "/api"), s);
+}
+
+// Under the prefix, the rest of the path is routed: the same ids and slots as at the root, a text slot and a path value still where
+// they are in the request head (four bytes later, the prefix's length).
+fn test_a_mounted_api_routes_the_rest_of_the_path[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = mounted_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "GET /api/health HTTP/1.0\r\n\r\n", 0, "1");
+            is(heap, ar, sr, "GET /api/items?limit=5&offset=7&role=admin&q=ab&verbose=true HTTP/1.0\r\n\r\n", 5, "2|5,1|7,1|37,42|45,47|1,1");
+            is(heap, ar, sr, "GET /api/items/5 HTTP/1.0\r\nIdempotency-Key: abc\r\n\r\n", 2, "3|5,1|44,47");
+            is(heap, ar, sr, "GET /api/items/%35 HTTP/1.0\r\n\r\n", 1, "3|5,1");
+            is(heap, ar, sr, "GET /api/pairs/3/4 HTTP/1.0\r\n\r\n", 2, "5|3,1|4,1");
+            is(heap, ar, sr, "GET /api/pairs/12/34 HTTP/1.0\r\n\r\n", 2, "5|12,1|34,1");
+            test.assert(bytes.equal(web.mounted(ar), "/api"));
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// `raw` is not the API's: dispatch answers `not_mine()` and writes nothing.
+fn not_mine[&h, &a, &s, &r](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte]) -> [heap] int {
+    is(heap, api, sc, raw, 0, "-2");
+    let answer = whole(heap, api, sc, raw);
+    borrow answer as &ab in {
+        test.assert_eq(buffer.size(ab), 0);
+    }
+    buffer.drop(heap, answer);
+    return 0;
+}
+
+// A path that is not under the prefix, or the prefix itself, is the application's, whatever its method, query or headers.
+fn test_a_mounted_api_leaves_other_paths_to_the_application[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = mounted_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            test.assert_eq(web.not_mine(), 0 - 2);
+            not_mine(heap, ar, sr, "GET /items HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /items/5 HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /apix/items HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /api HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /api?limit=0 HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET / HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /index.html HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /ap/items HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /API/items HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "GET /%61pi/items HTTP/1.0\r\n\r\n");
+            not_mine(heap, ar, sr, "POST /items?limit=0 HTTP/1.0\r\n\r\n");
+            test.assert_eq(web.under(ar, "/api/items"), 4);
+            test.assert_eq(web.under(ar, "/api/"), 4);
+            test.assert_eq(web.under(ar, "/api"), 0 - 1);
+            test.assert_eq(web.under(ar, "/apix/items"), 0 - 1);
+            test.assert_eq(web.under(ar, "/items"), 0 - 1);
+            test.assert_eq(web.under(ar, ""), 0 - 1);
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// Under the prefix the layer still answers what it answers at the root: the 404 of no route, the 405 with the routed path's `Allow`, the
+// 422 of a query or a path value.
+fn test_a_mounted_api_answers_its_own_refusals[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = mounted_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "GET /api/nope HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            is(heap, ar, sr, "GET /api/ HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            is(heap, ar, sr, "GET /api/api/items HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            is(heap, ar, sr, "POST /api/items HTTP/1.0\r\n\r\n", 0, "405|{\"error\":\"method not allowed\"}");
+            let answer = whole(heap, ar, sr, "DELETE /api/items/5 HTTP/1.0\r\n\r\n");
+            borrow answer as &ab in {
+                test.assert_eq(index_of(buffer.bytes(ab), "HTTP/1.1 405 Method Not Allowed\r\n"), 0);
+                test.assert(index_of(buffer.bytes(ab), "\r\nAllow: GET\r\n") > 0);
+            }
+            buffer.drop(heap, answer);
+            refused(heap, ar, sr, "GET /api/items?limit=0 HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/query/limit\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}");
+            refused(heap, ar, sr, "GET /api/items/0 HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/path/id\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}");
+            refused(heap, ar, sr, "GET /api/items/abc HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/path/id\",\"code\":\"type\",\"detail\":\"has the wrong type\"}");
+            refused(heap, ar, sr, "GET /api/pairs/0/100 HTTP/1.0\r\n\r\n", 2, "{\"pointer\":\"/path/a\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"},{\"pointer\":\"/path/b\",\"code\":\"maximum\",\"detail\":\"is above the maximum\"}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn mount_takes[&h, &p, &w](heap: &!h Heap, prefix: &p [byte], want: &w [byte]) -> [heap] int {
+    var api = web.mount(heap, web.empty(heap), "/before");
+    api = web.mount(heap, api, prefix);
+    borrow api as &ar in {
+        test.assert(bytes.equal(web.mounted(ar), want));
+    }
+    web.drop(heap, api);
+    return 0;
+}
+
+// What a prefix can be: `/` and segments of unreserved characters. Anything else leaves the API where it was (`/before` here); an empty
+// prefix puts it back at the root, where it is until `mount` is called.
+fn test_what_mount_takes_and_what_it_ignores[&h](heap: &!h Heap) -> [heap] int {
+    mount_takes(heap, "/api", "/api");
+    mount_takes(heap, "/v1/api", "/v1/api");
+    mount_takes(heap, "/A-z_0.9~", "/A-z_0.9~");
+    mount_takes(heap, "/a/.b/..c", "/a/.b/..c");
+    mount_takes(heap, "", "");
+    mount_takes(heap, "api", "/before");
+    mount_takes(heap, "/", "/before");
+    mount_takes(heap, "/api/", "/before");
+    mount_takes(heap, "//api", "/before");
+    mount_takes(heap, "/a//b", "/before");
+    mount_takes(heap, "/a b", "/before");
+    mount_takes(heap, "/%61pi", "/before");
+    mount_takes(heap, "/api?x", "/before");
+    mount_takes(heap, "/a/../b", "/before");
+    mount_takes(heap, "/a/./b", "/before");
+    mount_takes(heap, "/..", "/before");
+    let fresh = web.empty(heap);
+    borrow fresh as &fr in {
+        test.assert_eq(len(web.mounted(fr)), 0);
+        test.assert_eq(web.under(fr, "/anything"), 0);
+        test.assert_eq(web.under(fr, ""), 0);
+    }
+    web.drop(heap, fresh);
+    return 0;
+}
+
+// An API back at the root after a mount answers as one never mounted.
+fn test_an_api_mounted_back_at_the_root_is_as_before[&h](heap: &!h Heap) -> [heap] int {
+    let (mounted, s) = mounted_api(heap);
+    let api = web.mount(heap, mounted, "");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "GET /items/5 HTTP/1.0\r\nIdempotency-Key: abc\r\n\r\n", 2, "3|5,1|40,43");
+            is(heap, ar, sr, "GET /api/items HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            is(heap, ar, sr, "GET / HTTP/1.0\r\n\r\n", 0, "404|{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// The document of a mounted API says where it is: `servers` after `info`, the paths as declared.
+fn test_the_document_of_a_mounted_api_names_its_server[&h](heap: &!h Heap) -> [heap] int {
+    let (s, flag) = schema.new_bool(heap, schema.empty(heap));
+    var api = web.empty(heap);
+    let (a1, health) = web.operation(heap, api, "GET", "/health", "health");
+    api = web.respond(heap, a1, health, 200, "alive", flag);
+    api = web.mount(heap, api, "/v1/api");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"servers\":[{\"url\":\"/v1/api\"}],\"paths\":{\"/health\":{\"get\":{\"operationId\":\"health\",\"responses\":{\"200\":{\"description\":\"alive\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    api = web.mount(heap, api, "");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/health\":{\"get\":{\"operationId\":\"health\",\"responses\":{\"200\":{\"description\":\"alive\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}

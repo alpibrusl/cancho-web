@@ -1,7 +1,7 @@
 # cancho-web: a FastAPI-shaped layer for cancho
 
 > **Status: design, one real example built (§7), its declaration half extracted (§8), and parameters validated by
-> construction built (§9, 2026-10-08)**: `src/web.cho` writes the router and the OpenAPI document from one declaration, and
+> construction built (§9, 2026-10-08)**: the module `web` (`src/web.cho`, and `src/openapi.cho` for the document) writes the router and the OpenAPI document from one declaration, and
 > `web.dispatch` judges a request's declared parameters before the handler runs. Middleware is not built; the first section
 > says what this does *not* try to be.
 
@@ -589,7 +589,7 @@ auth, API keys in a header other than `Authorization`, and mTLS are not here; th
 * **The old caution in `requirements`' comment** (an operation the document says nothing about "should not read as open") is not what
   `guard` does, and §11.2 says why: a gate that disagrees with its own published document is the failure. It is kept as advice: use
   `default_require`.
-* **The package store was republished** (`.cancho-vcs`), as every change to `src/web.cho` needs.
+* **The package store was republished** (`.cancho-vcs`), as every change to the module `web` needs.
 * **Not done:** the server reads a request's body before `dispatch` runs, so an unauthenticated request costs what any request costs up
   to that point. Rate limiting is not here. `users`, `users_pg` and `users_threads` declare no security and do not call `guard`.
 
@@ -804,3 +804,100 @@ not an operation, so it has the API's default).
 * **Nothing changed without a form:** `examples/users`' served document is the checked-in `openapi.json` byte for byte, and
   `tests/guarded_e2e.py` passes (9 tests). `tests/e2e.py` was not run here (Schemathesis is not installed on this machine; CI runs it).
 * The store is republished (`scripts/publish.sh`).
+
+## 14. An API mounted under a path prefix
+
+Status: **built** (designed first; §14.5 says what was built and shown).
+
+### 14.1 What is asked for
+
+One server that serves a static site at `/` and an API under `/api/`: `GET /` is a page, `GET /api/items` is an operation. Today it
+cannot be written with this layer **[read, `src/web.cho`]**: `dispatch` routes `http.path(request, table)`, the whole path as sent, so the
+API would have to be declared with the prefix in every pattern (`/api/items`, `/api/items/:id`). Then the prefix is written once per
+operation instead of once, the document's `paths` carry it (a client generated from the document has it baked in), the same declaration
+cannot be served at the root in one deployment and under `/api` in another, and every request that is not the API's (`/index.html`) is
+answered by `dispatch` with its own 404, so the application never sees it. `find` takes the path from its caller, so a service that
+routes with `find` can strip a prefix itself, by hand, and the document still says nothing of it.
+
+### 14.2 The design
+
+* **The API is declared without the prefix**, as now (`/items`, `/items/:id`), and **mounted** at start-up:
+  `mount(heap, api, "/api")`. The prefix is chosen when the server starts (read from its command line, say), not written into the
+  declaration. It is kept on the `Api`, so `dispatch` and `openapi` read the same fact and cannot disagree. *Choice:* a prefix passed
+  to `dispatch` on each call and again to `openapi` was the other way; it would let the two be given different prefixes.
+* **What a prefix is.** Empty (the root: what every service has today), or `/` followed by one or more segments, each of letters,
+  digits, `-`, `.`, `_` and `~` (RFC 3986's unreserved characters), separated by single `/`, with no `.` or `..` segment and no `/` at
+  the end: `/api`, `/v1/api`. Anything else (`api`, `/api/`, `//api`, `/a b`, `/%61pi`, `/a/../b`, `/`) is **ignored**: the `Api` is
+  unchanged, as a default that cannot be taken is (§12), and `mounted(api)` reads back the prefix that took (empty for none). A later
+  `mount` replaces an earlier one; `mount(heap, api, "")` puts the API back at the root.
+* **Under or not.** A path is the API's when it begins with the prefix and the next byte is `/`: `/api/items` is, and so is `/api/`;
+  `/apix/items`, `/items` and `/api` itself are not. The comparison is of bytes as sent, as `route.find` compares a pattern
+  (`/%61pi/items` is not under `/api`). With no prefix every path is the API's. `under(api, path)` answers where the routed part begins
+  (0 with no prefix, the prefix's length when the path is under it) or -1, for a service that routes with `find`:
+  `find(api, method, path[at..len(path)], params)`.
+* **`dispatch` strips the prefix before routing** and routes the rest (`/items`): the 404 of no route, the 405 (its `Allow` is the
+  stripped path's), the 422 of a parameter and the slots are what they would be at the root. A path parameter's slot and a text slot
+  are still offsets into the request head (§9.3), so the prefix's length is added where a path value is found.
+* **A request outside the prefix is not the API's.** `dispatch` answers `not_mine()` (-2), writes nothing to `out` and does not look at
+  the method, the query or the headers: the application answers it (a file, its own 404). This is the one new answer of `dispatch`; an
+  API that is not mounted never gets it, so a service that does not call `mount` is unchanged.
+* **The document says where the API is.** With a prefix, `openapi` writes `"servers":[{"url":"/api"}]` after `info`. OpenAPI 3.1.0 says
+  a Server Object's `url` "MAY be relative, to indicate that the host location is relative to the location where the OpenAPI document
+  is being served", and that each path "is **appended** (no relative URL resolution) to the expanded URL from the Server Object's `url`"
+  (`versions/3.1.0.md` of the OpenAPI-Specification repository, the Server Object and the Paths Object, read 2026-12-08); `/api` is a
+  relative reference that keeps the document's host, and `/api` + `/items` is `/api/items`. Without one, nothing is written, which the
+  same text says means a server of `/`: the document is byte for byte what it is now.
+* Not changed: `find`, `allowed` (both take the path from the caller), `guard` (it takes the operation), `log_line` (it logs the path as
+  sent, prefix included). A `Location` the application writes is the application's: it reads the prefix with `mounted`.
+
+### 14.3 Held to (fixed before the code)
+
+* **Nothing changes without a mount**: the 27 unit tests unchanged and passing; the served documents of `users` and `users_pg` are the
+  committed ones byte for byte; the four end-to-end suites and `tests/guarded_e2e.py` pass.
+* **Unit tests** in `tests/web_test.cho`, on the API the dispatch tests use, mounted at `/api`: a route found under the prefix with its
+  slots (an integer, a text slot's offsets, a header, two path parameters), the same path without the prefix not the API's, `/apix/...`
+  and `/api` not the API's (and `out` untouched for each), `/api/` and `/api/nope` the layer's 404, a wrong method its 405 with `Allow`,
+  a bad query value and a bad path value its 422 with `/query/...` and `/path/...`; what `mount` takes and ignores, `mounted` and
+  `under`; the document with a prefix (`servers`) derived by hand, and without one unchanged.
+* **On a socket**: an example that serves a page at `/` and the API under the prefix from its command line, and an end-to-end test of
+  it: the page, the API's answers, the requests that are not the API's answered by the application, and the API's own document held to
+  OpenAPI 3.1 with every answer conforming to it.
+* **Mutants** of the new code, each caught by a test: the `/` after the prefix not required, the prefix not stripped, the prefix's
+  length not added to a path value's offset, `not_mine` answered as `answered`, `servers` not written, a bad prefix taken.
+
+### 14.4 Not in it
+
+Several APIs, or one API under several prefixes, in one `Api` (an application can hold two `Api`s and ask each); a prefix with a
+template (`/{tenant}/api`); serving the static files (the application's, as said); a redirect from `/api` to `/api/`.
+
+### 14.5 As built, and what was shown
+
+* `mount`, `mounted`, `under` and `not_mine` in `src/web.cho`; `dispatch` strips the prefix (`under`) and adds its length where a path
+  value is found (`check_param`'s `base`); `openapi` writes `servers`. The prefix is a record (`14`, its text) whose index is the first
+  int of `Api.index`, the pair that is not an operation, so reading it is one lookup and `Api` kept its fields.
+* **Unit tests, six new (33 in all; the 27 unchanged and passing):** `test_a_mounted_api_routes_the_rest_of_the_path` (ids and slots under
+  `/api`: a text slot at 37..42 where it is 33..38 at the root, a header at 44..47, `%35` decoded, two path parameters of one and two
+  digits), `test_a_mounted_api_leaves_other_paths_to_the_application` (`/items`, `/items/5`, `/apix/items`, `/api`, `/api?limit=0`, `/`,
+  `/ap/items`, `/API/items`, `/%61pi/items` and a `POST` outside: `not_mine` with `out` empty; `under`), `test_a_mounted_api_answers_its_own_refusals`
+  (404 for `/api/nope`, `/api/` and `/api/api/items`, 405 with `Allow: GET`, 422 for a query value, a path value and two path values),
+  `test_what_mount_takes_and_what_it_ignores` (five taken, eleven ignored), `test_an_api_mounted_back_at_the_root_is_as_before` and
+  `test_the_document_of_a_mounted_api_names_its_server` (derived by hand, with `servers` and, mounted back at the root, without).
+* **On a socket:** `examples/mounted` (`mounted <port> [<prefix>]`: `/health`, `/items?limit=`, `/items/:id` and the document, a page at
+  `/`) and `tests/mounted_e2e.py`, 7 tests: two copies, one at `/api` and one at the root; every answer of the API checked against its
+  document; `/items`, `/items/3`, `/health`, `/apix/items`, `/api`, `/api?limit=0`, `/%61pi/items`, `/openapi.json` and `POST /items`
+  answered by the application; the document valid OpenAPI 3.1 with `servers: [{"url": "/api"}]`; four prefixes refused at start (exit 2);
+  and Schemathesis, from `/api/openapi.json` (527 and 563 generated cases in the two runs made here, none failing). **Schemathesis reads the relative `servers` as this section does:**
+  with `servers` left out (a mutant), it sends `/items` and fails on the application's plain-text 404.
+* **Nothing changed without a mount:** `tests/e2e.py` (35 tests, 8 skipped without PostgreSQL), the same with `USERS_PG=1`, blocking and
+  with a pool of 2, and `tests/guarded_e2e.py` (9) pass, the served documents of `users` and `users_pg` byte for byte the committed ones.
+  The authority reports of the four services are unchanged; `examples/mounted`'s is pinned (`docs/authority-mounted.json`: no file, no
+  foreign symbol).
+* **Mutants, 13, each caught by a unit test:** the `/` after the prefix not required, the prefix not stripped, its length not added to a
+  path value, `not_mine` answered as `answered`, `servers` not written, any prefix taken, a `..` segment taken, an empty segment taken, a
+  byte outside the set taken, the 405's `Allow` of the whole path, `mount(heap, api, "")` not clearing, the prefix itself taken as under
+  it (a trap: `path[n]` past the end), and `under` answering -1 with no mount.
+* **What it costs** was not measured. Per request it adds one read of `Api.index` and, for a mounted API, one comparison of the prefix's
+  bytes.
+* **The module is two files now.** `src/web.cho` had passed 2,000 lines (2,240); the document writer moved to `src/openapi.cho`, which
+  declares the same module (cancho `docs/modules.md` §3.2). `cancho vcs publish` takes one file, so `scripts/publish.sh` publishes the two
+  joined, and `scripts/check-authority.sh` and the unit tests take `src/*.cho`.

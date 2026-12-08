@@ -130,11 +130,11 @@ jobs:
         env:
           CANCHO: ${{ github.workspace }}/cancho/target/release/cancho
         run: |
-          $CANCHO test tests/web_test.cho src/web.cho build/deps/*.cho --std
+          $CANCHO test tests/web_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO fmt --check examples src tests
 
       # What the users service can touch, as `cancho authority` reports it, is pinned in docs/authority.json: a new capability or foreign
-      # call is a red diff that only committing the new file makes green (scripts/check-authority.sh, which builds each example first). Pinned for users, guarded, users_pg and users_threads.
+      # call is a red diff that only committing the new file makes green (scripts/check-authority.sh, which builds each example first). Pinned for users, guarded, users_pg, users_threads and mounted.
       - name: The authority report is the committed one
         working-directory: web
         env:
@@ -147,6 +147,7 @@ jobs:
           EXAMPLE=guarded scripts/check-authority.sh
           EXAMPLE=users_pg scripts/check-authority.sh
           EXAMPLE=users_threads scripts/check-authority.sh
+          EXAMPLE=mounted scripts/check-authority.sh
 
       # `web.guard` and `web.log_line` on a real socket: examples/guarded (docs/design.md section 11).
       - name: The guarded example
@@ -158,7 +159,16 @@ jobs:
           PG_DIR: ${{ github.workspace }}/cancho-pg
         run: python3 tests/guarded_e2e.py
 
-      # `web` as a package: the committed store is what `src/web.cho` publishes.
+      # `web.mount` on a real socket: examples/mounted, the API under `/api` and a page at the root (docs/design.md section 14).
+      - name: The mounted example
+        working-directory: web
+        env:
+          CANCHO: ${{ github.workspace }}/cancho/target/release/cancho
+          CANCHO_DIR: ${{ github.workspace }}/cancho
+          SCHEMA_DIR: ${{ github.workspace }}/cancho-schema
+        run: python3 tests/mounted_e2e.py
+
+      # `web` as a package: the committed store is what `src/*.cho` publishes.
       - name: The package store is the published source
         working-directory: web
         env:

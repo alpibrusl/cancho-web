@@ -44,8 +44,8 @@ pub res struct Api {
     recs: vec.Vec[int],
     text: buffer.Buffer,
     ops: int,
-    // Two ints for each operation, in id order after a first pair that is not an operation (its second int is where the document's default security
-    // begins, a chain through field 7 of those records, or -1): where its record is in `recs`, and where its first parameter's is (-1 if
+    // Two ints for each operation, in id order after a first pair that is not an operation (its first int is the record of the prefix the API
+    // is mounted at, or -1, §14; its second where the document's default security begins, a chain through field 7 of those records, or -1): where its record is in `recs`, and where its first parameter's is (-1 if
     // it has none; the parameters of one operation are a chain through field 7 of their records). So that `dispatch`
     // reads the parameters of one operation and not the whole declaration.
     index: vec.Vec[int],
@@ -65,6 +65,7 @@ pub res struct Api {
 //   about:     11, kind (0 summary, 1 description), text_off, text_len, 0, 0, 0, 0
 //   form:      12, op (-1: the API's default), type_off, type_len, template_off, template_len, 0, 0      (§13)
 //   stream:    13, op, status, text_off, text_len, node (one event's schema, or -1), type_off, type_len  (§13)
+//   mount:     14, text_off, text_len, 0, 0, 0, 0, 0      (the prefix the API is served under, §14; the latest is `index[0]`)
 // A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text.
 fn rec_width() -> [] int {
     return 8;
@@ -120,6 +121,10 @@ fn tag_form() -> [] int {
 
 fn tag_stream() -> [] int {
     return 13;
+}
+
+fn tag_mount() -> [] int {
+    return 14;
 }
 
 pub fn empty[&h](heap: &!h Heap) -> [heap] Api {
@@ -976,6 +981,100 @@ pub fn most_params[&a](api: &a Api) -> [] int {
 }
 
 // ---------------------------------------------------------------------
+// Mounting: the API served under a path prefix (`docs/design.md` §14)
+// ---------------------------------------------------------------------
+
+// Whether `prefix` can be a mount: empty, or `/` and segments of letters, digits, `-`, `.`, `_` and `~`, each one byte or more, none
+// `.` or `..`, separated by one `/`, with no `/` at the end.
+fn mountable[&p](prefix: &p [byte]) -> [] bool {
+    if len(prefix) == 0 {
+        return true;
+    }
+    if int_of(prefix[0]) != 47 {
+        return false;
+    }
+    var i = 1;
+    while i <= len(prefix) {
+        var stop = i;
+        while stop < len(prefix) && int_of(prefix[stop]) != 47 {
+            let c = int_of(prefix[stop]);
+            let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122;
+            let digit = c >= 48 && c <= 57;
+            if !letter && !digit && c != 45 && c != 46 && c != 95 && c != 126 {
+                return false;
+            }
+            stop = stop + 1;
+        }
+        let segment = prefix[i..stop];
+        if len(segment) == 0 || bytes.equal(segment, ".") || bytes.equal(segment, "..") {
+            return false;
+        }
+        i = stop + 1;
+    }
+    return true;
+}
+
+// Serve the API under `prefix` (`/api`): `dispatch` routes the rest of a path that begins with it and a `/` (`/api/items` is routed as
+// `/items`), answers `not_mine()` for any other path, and `openapi` writes the prefix as the document's `servers`. The operations stay
+// declared without it. Empty puts the API back at the root. A prefix that is not `/` and segments of letters, digits, `-`, `.`, `_`
+// and `~` (or that ends in `/`, or has an empty, `.` or `..` segment) is ignored: ask `mounted`.
+pub fn mount[&h, &p](heap: &!h Heap, a: Api, prefix: &p [byte]) -> [heap] Api {
+    if !mountable(prefix) {
+        return a;
+    }
+    let Api { router, recs, text, ops, index } = a;
+    if len(prefix) == 0 {
+        var ix = index;
+        borrow mut ix as &!iw in {
+            vec.set(iw, 0, 0 - 1);
+        }
+        return Api { router: router, recs: recs, text: text, ops: ops, index: ix };
+    }
+    let (t, off) = text_add(heap, text, prefix);
+    var here = 0;
+    borrow recs as &rr in {
+        here = vec.size(rr);
+    }
+    let rc = put_rec(heap, recs, tag_mount(), off, len(prefix), 0, 0, 0, 0, 0);
+    var ix = index;
+    borrow mut ix as &!iw in {
+        vec.set(iw, 0, here);
+    }
+    return Api { router: router, recs: rc, text: t, ops: ops, index: ix };
+}
+
+// The prefix the API is mounted at; empty for the root.
+pub fn mounted[&a](api: &a Api) -> [] &a [byte] {
+    let m = vec.get(api.index, 0);
+    if m < 0 {
+        return buffer.bytes(api.text)[0..0];
+    }
+    let at = vec.get(api.recs, m + 1);
+    return buffer.bytes(api.text)[at..at + vec.get(api.recs, m + 2)];
+}
+
+// Where the part of `path` that is routed begins: 0 for an API at the root, the prefix's length for a path that begins with the prefix and
+// a `/`, and -1 for a path that is not the API's (`/apix/items` and `/api` itself are not under `/api`). For a service that routes with
+// `find`: `find(api, method, path[at..len(path)], params)`.
+pub fn under[&a, &p](api: &a Api, path: &p [byte]) -> [] int {
+    let prefix = mounted(api);
+    let n = len(prefix);
+    if n == 0 {
+        return 0;
+    }
+    if len(path) <= n || int_of(path[n]) != 47 || !bytes.equal(path[0..n], prefix) {
+        return 0 - 1;
+    }
+    return n;
+}
+
+// What `dispatch` answers for a request whose path is not under the API's prefix: nothing is written to `out`, and the request is the
+// application's to answer (a static file, its own 404). An API that is not mounted never answers it.
+pub fn not_mine() -> [] int {
+    return 0 - 2;
+}
+
+// ---------------------------------------------------------------------
 // Dispatch: the parameters of a request, judged by the nodes that document them
 // ---------------------------------------------------------------------
 //
@@ -1192,7 +1291,9 @@ fn slot_value[&s, &t](sc: &s schema.Schema, node: int, text: &t [byte], from: in
 // Judge the parameter whose record is `i` (the `k`-th of its operation), writing its slot, and answer the code of what is wrong
 // with it, or 0. `operation` is the operation's own record (it has the route pattern, which says which capture a path
 // parameter is). Nothing here allocates.
-fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i: int, operation: int, request: &q [byte], table: &t [int], params: &p [int], query: &q [byte], args: &!g [int], scratch: &!x [byte], k: int) -> [] int {
+// `base` is where the routed path begins in `request` (the path's start, plus the prefix's length when the API is mounted): `params` are
+// offsets into the routed path.
+fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i: int, operation: int, request: &q [byte], table: &t [int], params: &p [int], base: int, query: &q [byte], args: &!g [int], scratch: &!x [byte], k: int) -> [] int {
     let place = rec(api, i, 2);
     let node = rec(api, i, 5);
     let name = text_of(api, rec(api, i, 3), rec(api, i, 4));
@@ -1204,8 +1305,8 @@ fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i:
         let c = capture_index(text_of(api, rec(api, operation, 1), rec(api, operation, 2)), name);
         if c >= 0 {
             found = true;
-            from = table[1] + params[2 * c];
-            to = table[1] + params[2 * c + 1];
+            from = base + params[2 * c];
+            to = base + params[2 * c + 1];
         }
     } else if place == 1 {
         let (qf, qt) = http.query_value(query, name);
@@ -1307,7 +1408,7 @@ fn next_unknown[&a, &q](api: &a Api, first: int, query: &q [byte], start: int) -
 // parameter that is required and absent, given twice, or not a value of its node, and one for each key of the query that the
 // operation did not declare (an operation that declares no query parameter ignores the query string). The common answer is
 // 0, and nothing here allocates.
-fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte]) -> [] int {
+fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte]) -> [] int {
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
     let first = vec.get(api.index, 2 * id + 1);
@@ -1316,7 +1417,7 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
     var k = 0;
     var i = first;
     while i >= 0 {
-        if check_param(api, sc, i, operation, request, table, params, query, args, scratch, k) != 0 && errors < most_counted() {
+        if check_param(api, sc, i, operation, request, table, params, base, query, args, scratch, k) != 0 && errors < most_counted() {
             errors = errors + 1;
         }
         if rec(api, i, 2) == 1 {
@@ -1341,7 +1442,7 @@ fn judge[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, id: int,
 
 // `judge` again, for a request already known to break its declaration: the same errors, and the first `most_reported()` of them written
 // into a new buffer as the entries of a 422's `errors`. Answers the buffer and the count.
-fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
+fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, id: int, request: &q [byte], table: &t [int], params: &p [int], base: int, args: &!g [int], scratch: &!x [byte], plain: bool) -> [heap] (buffer.Buffer, int) {
     var b = buffer.empty(heap, 256);
     let query = http.query(request, table);
     let operation = vec.get(api.index, 2 * id);
@@ -1351,7 +1452,7 @@ fn explain[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s s
     var k = 0;
     var i = first;
     while i >= 0 {
-        let code = check_param(api, sc, i, operation, request, table, params, query, args, scratch, k);
+        let code = check_param(api, sc, i, operation, request, table, params, base, query, args, scratch, k);
         if code != 0 && errors < most_counted() {
             if errors < most_reported() {
                 b = put_error(heap, b, errors == 0, rec(api, i, 2), text_of(api, rec(api, i, 3), rec(api, i, 4)), code, plain);
@@ -1430,18 +1531,27 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
 //     (`slot`, `int_arg`, `present`, ...). `out` is untouched.
 //   * `answered()`: `out` holds the whole answer, ready to send -- the 404 for no such path, the 405 with
 //     `Allow`, or the 422 listing what was wrong. The handler does not run.
+//   * `not_mine()`, only for an API that is `mount`ed: the path is not under its prefix. `out` is untouched; the request is the
+//     application's. Under the prefix, the rest of the path is what is routed (§14).
 //
 // `params` is the table `find` fills (`most_params` x 2 ints), `args` the table of values
 // (`most_args`), `scratch` room to decode one value (a path or query value longer than it is
 // `max_length`). All three are the caller's, allocated once.
 pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], out: buffer.Buffer, keep: bool) -> [heap] (buffer.Buffer, int) {
-    let id = route.find(api.router, http.method(request, table), http.path(request, table), params);
+    let path = http.path(request, table);
+    let at = under(api, path);
+    if at < 0 {
+        return (out, not_mine());
+    }
+    let routed = path[at..len(path)];
+    let base = table[1] + at;
+    let id = route.find(api.router, http.method(request, table), routed, params);
     if id == 0 - 1 {
         return (answer_refusal(heap, api, 0 - 1, out, 404, "Not Found", "no such route", keep, ""), answered());
     }
     if id == 0 - 2 {
         var extra = buffer.append(heap, buffer.empty(heap, 48), "Allow: ");
-        extra = route.allowed(heap, api.router, http.path(request, table), params, extra);
+        extra = route.allowed(heap, api.router, routed, params, extra);
         extra = buffer.append(heap, extra, "\r\n");
         var answer = out;
         borrow extra as &eb in {
@@ -1456,11 +1566,11 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
         buffer.drop(heap, extra);
         return (answer, answered());
     }
-    if judge(api, sc, id, request, table, params, args, scratch) == 0 {
+    if judge(api, sc, id, request, table, params, base, args, scratch) == 0 {
         return (out, id);
     }
     let formed = form_of(api, id) >= 0;
-    let (eb, count) = explain(heap, api, sc, id, request, table, params, args, scratch, formed);
+    let (eb, count) = explain(heap, api, sc, id, request, table, params, base, args, scratch, formed);
     var answer = out;
     borrow eb as &er in {
         if formed {
@@ -1471,563 +1581,6 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
     }
     buffer.drop(heap, eb);
     return (answer, answered());
-}
-
-// ---------------------------------------------------------------------
-// The OpenAPI document
-// ---------------------------------------------------------------------
-
-fn text_of[&a](api: &a Api, at: int, n: int) -> [] &a [byte] {
-    return buffer.bytes(api.text)[at..at + n];
-}
-
-fn rec[&a](api: &a Api, i: int, k: int) -> [] int {
-    return vec.get(api.recs, i + k);
-}
-
-// The record index of operation `op` (1-based), or -1: the index `operation` kept, not a scan of the records.
-fn op_at[&a](api: &a Api, op: int) -> [] int {
-    if op < 1 || op > api.ops {
-        return 0 - 1;
-    }
-    return vec.get(api.index, 2 * op);
-}
-
-// Whether operations at records `i` and `j` have the same path.
-fn same_path[&a](api: &a Api, i: int, j: int) -> [] bool {
-    return bytes.equal(text_of(api, rec(api, i, 1), rec(api, i, 2)), text_of(api, rec(api, j, 1), rec(api, j, 2)));
-}
-
-// The record index of the component whose schema is `node`, or -1.
-fn comp_of[&a](api: &a Api, node: int) -> [] int {
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_comp() && rec(api, i, 3) == node {
-            return i;
-        }
-        i = i + rec_width();
-    }
-    return 0 - 1;
-}
-
-fn has_component[&a, &n](api: &a Api, name: &n [byte]) -> [] bool {
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_comp() && bytes.equal(text_of(api, rec(api, i, 1), rec(api, i, 2)), name) {
-            return true;
-        }
-        i = i + rec_width();
-    }
-    return false;
-}
-
-// `"schema": ...` for `node`: a `$ref` if it is a component, else the generated JSON
-// Schema inline.
-fn put_schema[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, node: int) -> [heap] json.Writer {
-    return put_schema_with(heap, w, api, sc, node, "");
-}
-
-// The JSON text of the default of the parameter record `i` (`5`, `-3`, `true`, `"asc"`), or an empty buffer if it has none.
-fn default_literal[&h, &a, &s](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, i: int) -> [heap] buffer.Buffer {
-    let f = rec(api, i, 6);
-    var b = buffer.empty(heap, 16);
-    if f >= 2 {
-        let v = unzig(f - 2);
-        if schema.is_bool(sc, rec(api, i, 5)) {
-            if v == 1 {
-                return buffer.append(heap, b, "true");
-            }
-            return buffer.append(heap, b, "false");
-        }
-        if v < 0 {
-            b = buffer.push(heap, b, byte_of(45));
-            return buffer.push_nat(heap, b, 0 - v);
-        }
-        return buffer.push_nat(heap, b, v);
-    }
-    if f <= 0 - 2 {
-        let r = 0 - 2 - f;
-        buffer.drop(heap, b);
-        var w = json.writer(heap, 32);
-        w = json.put_string(heap, w, text_of(api, rec(api, r, 2), rec(api, r, 3)));
-        return json.finish(w);
-    }
-    return b;
-}
-
-// `"schema": ...` for `node`, with `"default": <literal>` in it if `literal` is not empty.
-fn put_schema_with[&h, &a, &s, &l](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, node: int, literal: &l [byte]) -> [heap] json.Writer {
-    var o = json.put_key(heap, w, "schema");
-    let c = comp_of(api, node);
-    if c >= 0 {
-        o = json.begin_object(heap, o);
-        o = json.put_key(heap, o, "$ref");
-        var target = buffer.append(heap, buffer.empty(heap, 64), "#/components/schemas/");
-        target = buffer.append(heap, target, text_of(api, rec(api, c, 1), rec(api, c, 2)));
-        borrow target as &tb in {
-            o = json.put_string(heap, o, buffer.bytes(tb));
-        }
-        buffer.drop(heap, target);
-        if len(literal) > 0 {
-            o = json.put_key(heap, o, "default");
-            o = json.put_fragment(heap, o, literal);
-        }
-        return json.end_object(heap, o);
-    }
-    let fragment = schema.json_schema(heap, sc, node);
-    if len(literal) == 0 {
-        borrow fragment as &fb in {
-            o = json.put_fragment(heap, o, buffer.bytes(fb));
-        }
-        buffer.drop(heap, fragment);
-        return o;
-    }
-    // The fragment is one object, `{...}`; the default goes before its closing brace.
-    var joined = buffer.empty(heap, 64);
-    borrow fragment as &fb in {
-        joined = buffer.append(heap, joined, buffer.bytes(fb)[0..len(buffer.bytes(fb)) - 1]);
-    }
-    buffer.drop(heap, fragment);
-    joined = buffer.append(heap, joined, ",\"default\":");
-    joined = buffer.append(heap, joined, literal);
-    joined = buffer.append(heap, joined, "}");
-    borrow joined as &jb in {
-        o = json.put_fragment(heap, o, buffer.bytes(jb));
-    }
-    buffer.drop(heap, joined);
-    return o;
-}
-
-// `/users/:id` as `/users/{id}`, `/files/*rest` as `/files/{rest}`.
-fn put_path_key[&h, &p](heap: &!h Heap, w: json.Writer, pattern: &p [byte]) -> [heap] json.Writer {
-    var out = buffer.empty(heap, 64);
-    var in_param = false;
-    var i = 0;
-    while i < len(pattern) {
-        let c = int_of(pattern[i]);
-        if in_param && c == 47 {
-            out = buffer.push(heap, out, byte_of(125));
-            in_param = false;
-        }
-        if !in_param && (c == 58 || c == 42) {
-            out = buffer.push(heap, out, byte_of(123));
-            in_param = true;
-        } else {
-            out = buffer.push(heap, out, pattern[i]);
-        }
-        i = i + 1;
-    }
-    if in_param {
-        out = buffer.push(heap, out, byte_of(125));
-    }
-    var o = w;
-    borrow out as &ob in {
-        o = json.put_key(heap, o, buffer.bytes(ob));
-    }
-    buffer.drop(heap, out);
-    return o;
-}
-
-// The record of the description of the parameter named at `at`..`at + n` of operation `op`, or -1 (the last one declared wins).
-fn note_of[&a](api: &a Api, op: int, at: int, n: int) -> [] int {
-    var found = 0 - 1;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_note() && rec(api, i, 1) == op && bytes.equal(text_of(api, rec(api, i, 2), rec(api, i, 3)), text_of(api, at, n)) {
-            found = i;
-        }
-        i = i + rec_width();
-    }
-    return found;
-}
-
-// The record of the `kind` words of operation `op`, or -1 (the last one declared wins).
-fn words_of[&a](api: &a Api, op: int, kind: int) -> [] int {
-    var found = 0 - 1;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_words() && rec(api, i, 1) == op && rec(api, i, 2) == kind {
-            found = i;
-        }
-        i = i + rec_width();
-    }
-    return found;
-}
-
-// One parameter object: `{"name", "in", "required", "schema"}`.
-fn put_param[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, i: int) -> [heap] json.Writer {
-    var o = json.begin_object(heap, w);
-    o = json.put_key(heap, o, "name");
-    o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
-    o = json.put_key(heap, o, "in");
-    if rec(api, i, 2) == 0 {
-        o = json.put_string(heap, o, "path");
-    } else if rec(api, i, 2) == 1 {
-        o = json.put_string(heap, o, "query");
-    } else {
-        o = json.put_string(heap, o, "header");
-    }
-    o = json.put_key(heap, o, "required");
-    o = json.put_bool(heap, o, rec(api, i, 6) == 1);
-    let n = note_of(api, rec(api, i, 1), rec(api, i, 3), rec(api, i, 4));
-    if n >= 0 {
-        o = json.put_key(heap, o, "description");
-        o = json.put_string(heap, o, text_of(api, rec(api, n, 4), rec(api, n, 5)));
-    }
-    let literal = default_literal(heap, api, sc, i);
-    borrow literal as &lb in {
-        o = put_schema_with(heap, o, api, sc, rec(api, i, 5), buffer.bytes(lb));
-    }
-    buffer.drop(heap, literal);
-    return json.end_object(heap, o);
-}
-
-// Whether a path parameter named like the one at record `i` was already declared, by an
-// operation with the path of operation record `first`, at an earlier record.
-fn path_param_seen[&a](api: &a Api, first: int, i: int) -> [] bool {
-    var j = 0;
-    while j < i {
-        if rec(api, j, 0) == tag_param() && rec(api, j, 2) == 0 && bytes.equal(text_of(api, rec(api, j, 3), rec(api, j, 4)), text_of(api, rec(api, i, 3), rec(api, i, 4))) {
-            // declared earlier: by an operation of this same path?
-            let owner = op_at(api, rec(api, j, 1));
-            if owner >= 0 && same_path(api, first, owner) {
-                return true;
-            }
-        }
-        j = j + rec_width();
-    }
-    return false;
-}
-
-// `{"name": []}`, one alternative of a `security` array.
-fn put_requirement[&h, &a](heap: &!h Heap, w: json.Writer, api: &a Api, at: int, n: int) -> [heap] json.Writer {
-    var o = json.begin_object(heap, w);
-    o = json.put_key(heap, o, text_of(api, at, n));
-    o = json.begin_array(heap, o);
-    o = json.end_array(heap, o);
-    return json.end_object(heap, o);
-}
-
-fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, op: int, at: int) -> [heap] json.Writer {
-    var o = json.begin_object(heap, w);
-    o = json.put_key(heap, o, "operationId");
-    o = json.put_string(heap, o, text_of(api, rec(api, at, 4), rec(api, at, 5)));
-    let sum = words_of(api, op, 0);
-    if sum >= 0 {
-        o = json.put_key(heap, o, "summary");
-        o = json.put_string(heap, o, text_of(api, rec(api, sum, 3), rec(api, sum, 4)));
-    }
-    let desc = words_of(api, op, 1);
-    if desc >= 0 {
-        o = json.put_key(heap, o, "description");
-        o = json.put_string(heap, o, text_of(api, rec(api, desc, 3), rec(api, desc, 4)));
-    }
-
-    var queries = 0;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_param() && rec(api, i, 1) == op && rec(api, i, 2) >= 1 {
-            if queries == 0 {
-                o = json.put_key(heap, o, "parameters");
-                o = json.begin_array(heap, o);
-            }
-            o = put_param(heap, o, api, sc, i);
-            queries = queries + 1;
-        }
-        i = i + rec_width();
-    }
-    if queries > 0 {
-        o = json.end_array(heap, o);
-    }
-
-    i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_body() && rec(api, i, 1) == op {
-            o = json.put_key(heap, o, "requestBody");
-            o = json.begin_object(heap, o);
-            o = json.put_key(heap, o, "required");
-            o = json.put_bool(heap, o, rec(api, i, 3) == 0);
-            o = json.put_key(heap, o, "content");
-            o = json.begin_object(heap, o);
-            o = json.put_key(heap, o, "application/json");
-            o = json.begin_object(heap, o);
-            o = put_schema(heap, o, api, sc, rec(api, i, 2));
-            o = json.end_object(heap, o);
-            o = json.end_object(heap, o);
-            o = json.end_object(heap, o);
-        }
-        i = i + rec_width();
-    }
-
-    let open = is_open(api, op);
-    let alternatives = own_alternatives(api, op);
-    if open || alternatives > 0 {
-        o = json.put_key(heap, o, "security");
-        o = json.begin_array(heap, o);
-        if !open {
-            var sj = sec_head(api, op);
-            while sj >= 0 {
-                o = put_requirement(heap, o, api, rec(api, sj, 2), rec(api, sj, 3));
-                sj = rec(api, sj, 7);
-            }
-        }
-        o = json.end_array(heap, o);
-    }
-
-    o = json.put_key(heap, o, "responses");
-    o = json.begin_object(heap, o);
-    i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_stream() && rec(api, i, 1) == op {
-            var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
-            borrow status as &sb in {
-                o = json.put_key(heap, o, buffer.bytes(sb));
-            }
-            buffer.drop(heap, status);
-            o = json.begin_object(heap, o);
-            o = json.put_key(heap, o, "description");
-            o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
-            o = json.put_key(heap, o, "content");
-            o = json.begin_object(heap, o);
-            o = json.put_key(heap, o, text_of(api, rec(api, i, 6), rec(api, i, 7)));
-            o = json.begin_object(heap, o);
-            if rec(api, i, 5) >= 0 {
-                o = put_schema(heap, o, api, sc, rec(api, i, 5));
-            }
-            o = json.end_object(heap, o);
-            o = json.end_object(heap, o);
-            o = json.end_object(heap, o);
-        }
-        if rec(api, i, 0) == tag_resp() && rec(api, i, 1) == op {
-            var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
-            borrow status as &sb in {
-                o = json.put_key(heap, o, buffer.bytes(sb));
-            }
-            buffer.drop(heap, status);
-            o = json.begin_object(heap, o);
-            let node = rec(api, i, 5);
-            if node == 0 - 2 {
-                o = json.put_key(heap, o, "$ref");
-                o = json.put_string(heap, o, "#/components/responses/Problem");
-            } else if node == 0 - 3 {
-                o = json.put_key(heap, o, "$ref");
-                o = json.put_string(heap, o, "#/components/responses/Error");
-                o = json.put_key(heap, o, "description");
-                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
-            } else {
-                o = json.put_key(heap, o, "description");
-                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
-                if rec(api, i, 7) > 0 {
-                    o = json.put_key(heap, o, "headers");
-                    o = json.begin_object(heap, o);
-                    o = json.put_key(heap, o, text_of(api, rec(api, i, 6), rec(api, i, 7)));
-                    o = json.begin_object(heap, o);
-                    o = json.put_key(heap, o, "schema");
-                    o = json.begin_object(heap, o);
-                    o = json.put_key(heap, o, "type");
-                    o = json.put_string(heap, o, "string");
-                    o = json.end_object(heap, o);
-                    o = json.end_object(heap, o);
-                    o = json.end_object(heap, o);
-                }
-                if node == 0 - 4 {
-                    o = json.put_key(heap, o, "content");
-                    o = json.put_fragment(heap, o, "{\"text/plain\":{\"schema\":{\"type\":\"string\"}}}");
-                }
-                if node >= 0 {
-                    o = json.put_key(heap, o, "content");
-                    o = json.begin_object(heap, o);
-                    o = json.put_key(heap, o, "application/json");
-                    o = json.begin_object(heap, o);
-                    o = put_schema(heap, o, api, sc, node);
-                    o = json.end_object(heap, o);
-                    o = json.end_object(heap, o);
-                }
-            }
-            o = json.end_object(heap, o);
-        }
-        i = i + rec_width();
-    }
-    o = json.end_object(heap, o);
-    return json.end_object(heap, o);
-}
-
-// `"paths": { ... }`: each distinct path of a documented operation once, in the order
-// the paths first appear, with its path parameters and then its operations in the order
-// they were declared.
-fn put_paths[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema) -> [heap] json.Writer {
-    var o = json.put_key(heap, w, "paths");
-    o = json.begin_object(heap, o);
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_op() {
-            var first = true;
-            var j = 0;
-            while j < i {
-                if rec(api, j, 0) == tag_op() && rec(api, j, 6) == 1 && same_path(api, i, j) {
-                    first = false;
-                }
-                j = j + rec_width();
-            }
-            if rec(api, i, 6) == 1 && first {
-                o = put_path_key(heap, o, text_of(api, rec(api, i, 1), rec(api, i, 2)));
-                o = json.begin_object(heap, o);
-
-                // the path's parameters, once each, whichever operation declared them
-                var wrote = 0;
-                var k = 0;
-                while k < vec.size(api.recs) {
-                    if rec(api, k, 0) == tag_param() && rec(api, k, 2) == 0 {
-                        let owner = op_at(api, rec(api, k, 1));
-                        if owner >= 0 && same_path(api, i, owner) && !path_param_seen(api, i, k) {
-                            if wrote == 0 {
-                                o = json.put_key(heap, o, "parameters");
-                                o = json.begin_array(heap, o);
-                            }
-                            o = put_param(heap, o, api, sc, k);
-                            wrote = wrote + 1;
-                        }
-                    }
-                    k = k + rec_width();
-                }
-                if wrote > 0 {
-                    o = json.end_array(heap, o);
-                }
-
-                // its operations
-                var m = 0;
-                var m_op = 0;
-                while m < vec.size(api.recs) {
-                    if rec(api, m, 0) == tag_op() {
-                        m_op = m_op + 1;
-                        if rec(api, m, 6) == 1 && same_path(api, i, m) {
-                            o = json.put_key(heap, o, method_key(rec(api, m, 3)));
-                            o = put_operation(heap, o, api, sc, m_op, m);
-                        }
-                    }
-                    m = m + rec_width();
-                }
-                o = json.end_object(heap, o);
-            }
-        }
-        i = i + rec_width();
-    }
-    return json.end_object(heap, o);
-}
-
-fn problem_response_json() -> [] &static [byte] {
-    return "{\"description\":\"a problem\",\"content\":{\"application/problem+json\":{\"schema\":{\"$ref\":\"#/components/schemas/Problem\"}}}}";
-}
-
-fn error_response_json() -> [] &static [byte] {
-    return "{\"description\":\"an error\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Error\"}}}}";
-}
-
-fn has_tag[&a](api: &a Api, tag: int) -> [] bool {
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag {
-            return true;
-        }
-        i = i + rec_width();
-    }
-    return false;
-}
-
-// The document: OpenAPI 3.1, `info`, `paths` from the declared operations, and
-// `components` -- the shared problem response (if a component is named `Problem`) and
-// every component's schema, generated by `cancho-schema` from the nodes the
-// application validates with.
-pub fn openapi[&h, &a, &s, &t, &v](heap: &!h Heap, api: &a Api, sc: &s schema.Schema, title: &t [byte], version: &v [byte]) -> [heap] buffer.Buffer {
-    var w = json.writer(heap, 8192);
-    w = json.begin_object(heap, w);
-    w = json.put_key(heap, w, "openapi");
-    w = json.put_string(heap, w, "3.1.0");
-    w = json.put_key(heap, w, "info");
-    w = json.begin_object(heap, w);
-    w = json.put_key(heap, w, "title");
-    w = json.put_string(heap, w, title);
-    w = json.put_key(heap, w, "version");
-    w = json.put_string(heap, w, version);
-    var ab = 0;
-    while ab < vec.size(api.recs) {
-        if rec(api, ab, 0) == tag_about() && rec(api, ab, 3) > 0 {
-            if rec(api, ab, 1) == 0 {
-                w = json.put_key(heap, w, "summary");
-            } else {
-                w = json.put_key(heap, w, "description");
-            }
-            w = json.put_string(heap, w, text_of(api, rec(api, ab, 2), rec(api, ab, 3)));
-        }
-        ab = ab + rec_width();
-    }
-    w = json.end_object(heap, w);
-    if has_tag(api, tag_default()) {
-        w = json.put_key(heap, w, "security");
-        w = json.begin_array(heap, w);
-        var d = vec.get(api.index, 1);
-        while d >= 0 {
-            w = put_requirement(heap, w, api, rec(api, d, 1), rec(api, d, 2));
-            d = rec(api, d, 7);
-        }
-        w = json.end_array(heap, w);
-    }
-    w = put_paths(heap, w, api, sc);
-    w = json.put_key(heap, w, "components");
-    w = json.begin_object(heap, w);
-    if has_component(api, "Problem") || has_component(api, "Error") {
-        w = json.put_key(heap, w, "responses");
-        w = json.begin_object(heap, w);
-        if has_component(api, "Problem") {
-            w = json.put_key(heap, w, "Problem");
-            w = json.put_fragment(heap, w, problem_response_json());
-        }
-        if has_component(api, "Error") {
-            w = json.put_key(heap, w, "Error");
-            w = json.put_fragment(heap, w, error_response_json());
-        }
-        w = json.end_object(heap, w);
-    }
-    if has_tag(api, tag_scheme()) {
-        w = json.put_key(heap, w, "securitySchemes");
-        w = json.begin_object(heap, w);
-        var k = 0;
-        while k < vec.size(api.recs) {
-            if rec(api, k, 0) == tag_scheme() {
-                w = json.put_key(heap, w, text_of(api, rec(api, k, 1), rec(api, k, 2)));
-                w = json.begin_object(heap, w);
-                w = json.put_key(heap, w, "type");
-                w = json.put_string(heap, w, "http");
-                w = json.put_key(heap, w, "scheme");
-                w = json.put_string(heap, w, "bearer");
-                if rec(api, k, 5) > 0 {
-                    w = json.put_key(heap, w, "description");
-                    w = json.put_string(heap, w, text_of(api, rec(api, k, 4), rec(api, k, 5)));
-                }
-                w = json.end_object(heap, w);
-            }
-            k = k + rec_width();
-        }
-        w = json.end_object(heap, w);
-    }
-    w = json.put_key(heap, w, "schemas");
-    w = json.begin_object(heap, w);
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_comp() {
-            w = json.put_key(heap, w, text_of(api, rec(api, i, 1), rec(api, i, 2)));
-            let fragment = schema.json_schema(heap, sc, rec(api, i, 3));
-            borrow fragment as &fb in {
-                w = json.put_fragment(heap, w, buffer.bytes(fb));
-            }
-            buffer.drop(heap, fragment);
-        }
-        i = i + rec_width();
-    }
-    w = json.end_object(heap, w);
-    w = json.end_object(heap, w);
-    w = json.end_object(heap, w);
-    return json.finish(w);
 }
 
 // ---------------------------------------------------------------------
