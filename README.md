@@ -31,7 +31,8 @@ An API can be served under a path prefix chosen at start-up, beside whatever els
 declares it once: every refusal the layer writes, a body's included, is then in that shape, and the document describes it
 ([`docs/design.md`](docs/design.md) §15, `examples/formed`). An `OPTIONS` to a declared path is answered by the layer, a 204 with `Allow`,
 unless the application declared one itself ([`docs/design.md`](docs/design.md) §16). A cookie is a parameter like the others, read from the
-`Cookie` header ([`docs/design.md`](docs/design.md) §17).
+`Cookie` header ([`docs/design.md`](docs/design.md) §17). Header lines declared once on the API are written on every answer the layer
+writes, its refusals and its 204 included ([`docs/design.md`](docs/design.md) §18).
 
 ## What you get
 
@@ -44,6 +45,11 @@ unless the application declared one itself ([`docs/design.md`](docs/design.md) �
 * **`OPTIONS` from the declaration.** An `OPTIONS` to a path the API has is a 204 with `Allow` (its declared methods and `OPTIONS`), and
   the 405's `Allow` lists `OPTIONS` too; an application that answers a CORS preflight itself declares `OPTIONS` for the path and is routed
   to as for any method. The layer writes no `Access-Control-*` header.
+* **Header lines on every answer.** `web.always_headers(heap, api, "X-Content-Type-Options: nosniff\r\nCache-Control: no-store")`
+  declares lines the layer writes on each answer it writes itself (404, 405, 204, 422, 401, 403, 400, 415), after its own; the
+  application puts the same lines on its answers with `web.always_headers_of(api)`. A name the layer writes (`Content-Type`,
+  `Content-Length`, `Connection`, `Transfer-Encoding`, `Allow`, `WWW-Authenticate`), a name given twice and a malformed line are refused
+  at declaration, each with a rule tag (`web.always_headers_take`, `web.always_headers_rule`).
 * **A contract that is a file.** The served document is byte for byte the checked-in `openapi.json`, and Schemathesis generates requests from it.
 * **Who may call, declared and enforced.** Bearer schemes, `require` and `no_auth` are written to the document and can be read back, and `web.guard` checks a request against them: 401, 403, or through. The tokens are data, not a callback.
 * **Under a prefix, beside a site.** `web.mount(heap, api, "/api")` serves the API, declared without the prefix, under `/api/`; `dispatch`
@@ -401,7 +407,8 @@ The real binary on a real socket, a real HTTP client, and:
 cancho test tests/web_test.cho src/*.cho build/deps/*.cho --std     # `web` unit tests (after a build has fetched build/deps)
 cancho test tests/options_test.cho src/*.cho build/deps/*.cho --std # and those of `OPTIONS` (design section 16)
 cancho test tests/cookie_test.cho src/*.cho build/deps/*.cho --std  # and of cookie parameters (section 17)
-python3 tests/guarded_e2e.py      # examples/guarded on a socket: 401, 403, the access log
+cancho test tests/always_test.cho src/*.cho build/deps/*.cho --std  # and of the lines on every answer (section 18)
+python3 tests/guarded_e2e.py      # examples/guarded on a socket: 401, 403, the lines on every answer, the access log
 python3 tests/mounted_e2e.py      # examples/mounted on a socket: the API under /api, the rest the application's, Schemathesis
 python3 tests/formed_e2e.py       # examples/formed on a socket: every refusal in the API's own shape, and as problem+json without it
 benches/check.sh                  # the Go and C implementations still do the same work (seconds)
@@ -460,12 +467,13 @@ docs/authority-*.json     the same for guarded, mounted, formed, users_pg (it ad
                           nonce) and users_threads (it adds `conc`); none has a foreign symbol
 deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
-examples/guarded/         `web.guard` and `web.log_line` on a socket; tests/guarded_e2e.py holds it to its document
+examples/guarded/         `web.guard`, `web.log_line` and `web.always_headers` on a socket; tests/guarded_e2e.py holds it to its document
 examples/mounted/         `web.mount`: the API under a prefix and a page at the root, and a declared `OPTIONS`; tests/mounted_e2e.py holds it to its document
 examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape, and two cookies; tests/formed_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 tests/options_test.cho     unit tests of the `OPTIONS` answers, whole answers derived by hand
 tests/cookie_test.cho      unit tests of cookie parameters: slots, refusals and the document, derived by hand
+tests/always_test.cho      unit tests of the lines on every answer: each answer of the layer whole, and what a declaration may be
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work
                           (`ab.sh` times two builds of the service, alternated: is a change free?)

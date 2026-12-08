@@ -261,18 +261,23 @@ fn answer_formed[&h, &a, &m, &p, &l, &x](heap: &!h Heap, api: &a Api, f: int, op
 }
 
 // A refusal of `op` (-1: none) with no list of errors: in its form when the API declares one, else the problem document of `title`
-// and `detail`.
+// and `detail`. `extra` is the layer's own lines (`Allow`, `WWW-Authenticate`); the API's `always_headers` follow them.
 fn answer_refusal[&h, &a, &t, &d, &x](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, status: int, title: &t [byte], detail: &d [byte], keep: bool, extra: &x [byte]) -> [heap] buffer.Buffer {
     let f = form_of(api, op);
-    if f < 0 {
-        return answer_problem_with(heap, out, status, title, detail, keep, extra);
-    }
-    let none = vec.empty(heap, 1, 0);
+    let all = with_always(heap, api, extra);
     var answer = out;
-    borrow none as &nr in {
-        answer = answer_formed(heap, api, f, op, answer, status, detail, "", nr, keep, extra);
+    borrow all as &lb in {
+        if f < 0 {
+            answer = answer_problem_with(heap, answer, status, title, detail, keep, buffer.bytes(lb));
+        } else {
+            let none = vec.empty(heap, 1, 0);
+            borrow none as &nr in {
+                answer = answer_formed(heap, api, f, op, answer, status, detail, "", nr, keep, buffer.bytes(lb));
+            }
+            vec.drop(heap, none);
+        }
     }
-    vec.drop(heap, none);
+    buffer.drop(heap, all);
     return answer;
 }
 
@@ -292,9 +297,13 @@ fn answer_listed[&h, &a, &p, &l](heap: &!h Heap, api: &a Api, op: int, out: buff
         k = k + 3;
     }
     var answer = out;
+    let all = with_always(heap, api, "");
     borrow sentence as &sb in {
-        answer = answer_formed(heap, api, form_of(api, op), op, answer, status, buffer.bytes(sb), ptrs, list, keep, "");
+        borrow all as &lb in {
+            answer = answer_formed(heap, api, form_of(api, op), op, answer, status, buffer.bytes(sb), ptrs, list, keep, buffer.bytes(lb));
+        }
     }
+    buffer.drop(heap, all);
     buffer.drop(heap, sentence);
     return answer;
 }
@@ -372,10 +381,14 @@ pub fn check_body[&h, &a, &s, &q, &t, &b, &p, &u, &e](heap: &!h Heap, api: &a Ap
     var answer = out;
     if form_of(api, op) < 0 {
         let p = schema.problem(heap, sc, body, tape, errs, 422, "Unprocessable Content");
+        let all = with_always(heap, api, "");
         borrow p as &pb in {
-            answer = http.respond_head_with(heap, answer, 422, "application/problem+json", len(buffer.bytes(pb)), keep, "");
+            borrow all as &lb in {
+                answer = http.respond_head_with(heap, answer, 422, "application/problem+json", len(buffer.bytes(pb)), keep, buffer.bytes(lb));
+            }
             answer = buffer.append(heap, answer, buffer.bytes(pb));
         }
+        buffer.drop(heap, all);
         buffer.drop(heap, p);
         return (answer, false);
     }
@@ -403,4 +416,127 @@ pub fn check_body[&h, &a, &s, &q, &t, &b, &p, &u, &e](heap: &!h Heap, api: &a Ap
     vec.drop(heap, list);
     buffer.drop(heap, ptrs);
     return (answer, false);
+}
+
+// ---------------------------------------------------------------------
+// Header lines on every answer the layer writes (`docs/design.md` §18)
+// ---------------------------------------------------------------------
+
+fn tag_always() -> [] int {
+    return 17;
+}
+
+// Whether two header names are the same, ASCII case ignored.
+fn same_name[&a, &b](x: &a [byte], y: &b [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if lower_byte(int_of(x[i])) != lower_byte(int_of(y[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A name the layer writes itself, on some answer: the head writers' own, the 405's and 204's `Allow`, and `guard`'s `WWW-Authenticate`.
+fn reserved_name[&n](name: &n [byte]) -> [] bool {
+    return same_name(name, "Content-Type") || same_name(name, "Content-Length") || same_name(name, "Connection") || same_name(name, "Transfer-Encoding") || same_name(name, "Allow") || same_name(name, "WWW-Authenticate");
+}
+
+// Where the line after the one that has `lines[from]` begins (`http.valid_extra` took `lines`: a line ends with a line feed, or at the end).
+fn next_line[&l](lines: &l [byte], from: int) -> [] int {
+    var i = from;
+    while i < len(lines) && int_of(lines[i]) != 10 {
+        i = i + 1;
+    }
+    return i + 1;
+}
+
+// Where the name of the line that begins at `at` ends (its `:`).
+fn name_end[&l](lines: &l [byte], at: int) -> [] int {
+    var i = at;
+    while int_of(lines[i]) != 58 {
+        i = i + 1;
+    }
+    return i;
+}
+
+// Whether `always_headers` takes `lines`: 0, or the code of what is wrong with them (`always_headers_rule` is its tag): 1, not header lines
+// as `http.valid_extra` takes them; 2, a name the layer writes itself (`Content-Type`, `Content-Length`, `Connection`,
+// `Transfer-Encoding`, `Allow`, `WWW-Authenticate`, in any case); 3, a name given twice, in any case. An empty text is taken: no lines.
+pub fn always_headers_take[&l](lines: &l [byte]) -> [] int {
+    if !http.valid_extra(lines) {
+        return 1;
+    }
+    var at = 0;
+    while at < len(lines) {
+        let colon = name_end(lines, at);
+        if reserved_name(lines[at..colon]) {
+            return 2;
+        }
+        var p = 0;
+        while p < at {
+            let pc = name_end(lines, p);
+            if same_name(lines[p..pc], lines[at..colon]) {
+                return 3;
+            }
+            p = next_line(lines, pc);
+        }
+        at = next_line(lines, colon);
+    }
+    return 0;
+}
+
+// The rule tag of a code of `always_headers_take`; an empty text for 0 or a code it does not answer.
+pub fn always_headers_rule(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "web.headers.syntax";
+    }
+    if code == 2 {
+        return "web.headers.reserved";
+    }
+    if code == 3 {
+        return "web.headers.duplicate";
+    }
+    return "";
+}
+
+// Header lines (`Name: value`, separated by CRLF, the last CRLF optional) written on every answer the layer writes itself, after its own
+// lines: `dispatch`'s 404, 405, 204 and 422, `guard`'s 401 and 403, `check_body`'s 400, 415 and 422. Not on the application's answers:
+// it reads them back with `always_headers_of` and passes them as its own `extra`. A later call replaces an earlier one; an empty text
+// declares none. Traps on lines `always_headers_take` refuses: the program's mistake, found when the API is declared.
+pub fn always_headers[&h, &l](heap: &!h Heap, a: Api, lines: &l [byte]) -> [heap] Api {
+    if always_headers_take(lines) != 0 {
+        trap();
+    }
+    let Api { router, recs, text, ops, index } = a;
+    let (t, at) = text_add(heap, text, lines);
+    let rc = put_rec(heap, recs, tag_always(), at, len(lines), 0, 0, 0, 0, 0);
+    return Api { router: router, recs: rc, text: t, ops: ops, index: index };
+}
+
+// The lines `always_headers` declared last; an empty text for none.
+pub fn always_headers_of[&a](api: &a Api) -> [] &a [byte] {
+    var found = 0 - 1;
+    var i = 0;
+    while i < vec.size(api.recs) {
+        if rec(api, i, 0) == tag_always() {
+            found = i;
+        }
+        i = i + rec_width();
+    }
+    if found < 0 {
+        return text_of(api, 0, 0);
+    }
+    return text_of(api, rec(api, found, 1), rec(api, found, 2));
+}
+
+// The layer's own lines `extra`, then the API's `always_headers`, for the head of an answer the layer writes. Every `extra` the layer
+// passes is empty or ends in CRLF (`Allow: ...\r\n`, `WWW-Authenticate: ...\r\n`), so the two are joined as they are.
+fn with_always[&h, &a, &x](heap: &!h Heap, api: &a Api, extra: &x [byte]) -> [heap] buffer.Buffer {
+    let lines = always_headers_of(api);
+    return buffer.append(heap, buffer.append(heap, buffer.empty(heap, len(extra) + len(lines)), extra), lines);
 }

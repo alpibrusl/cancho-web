@@ -1247,3 +1247,101 @@ holds an array or an object (a cookie is one scalar here, as a header is).
   before it starts), for want of a test of a bare `session`; it has two now and is caught.
 * **What it costs** was not measured: an operation without a cookie is unchanged; one with `k` cookies reads the `Cookie` lines `k`
   times, each a pass over their bytes.
+
+## 18. Header lines on every answer the layer writes
+
+Status: **built** (designed first; §18.5 says what was built and shown).
+
+### 18.1 What is asked for
+
+An application that sends the same header lines on every answer (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`) writes them on its own answers with `server.reply_with`'s `extra`. The answers the layer writes itself
+cannot carry them **[read, `src/web.cho`, `src/refusals.cho`]**: `dispatch`'s 404, 405, 204 (§16) and 422, `guard`'s 401 and 403, and
+`check_body`'s 400, 415 and 422 are written with only the layer's own lines (`Allow`, `WWW-Authenticate`), into `out`, and returned as
+bytes; the application could only take the head apart after the fact to add a line.
+
+### 18.2 The design
+
+* **`always_headers(heap, api, lines) -> Api`** declares, once, at start-up, header lines written on every answer the layer writes:
+  `lines` is `Name: value` lines separated by CRLF, the last one's CRLF optional (`"X-Content-Type-Options: nosniff\r\nCache-Control:
+  no-store"`), as `http.respond_head_with`'s `extra` takes them. A later call replaces an earlier one; `""` declares none again (as
+  `mount` does, §14). **`always_headers_of(api)`** reads back what took (empty for none), so that the application can put the same lines
+  on its own answers (`server.reply_with(heap, out, 200, body, keep, web.always_headers_of(api))`) from one declaration.
+* **Where they are written:** on every answer the layer writes itself, after its own lines: `dispatch`'s 404, 405, 204 and 422,
+  `guard`'s 401 and 403, `check_body`'s 400, 415 and 422, in an error form (§15) or as problem+json alike. **Not** on the answers the
+  application writes (its handler's, its own 404 for `not_mine()`), nor by the writers the application calls with no `Api` in hand
+  (`unauthorized`, `forbidden`, `stream_head`): those take no `Api`, so they cannot read the declaration, and giving them one would
+  change their signature for every caller. *Choice:* the application's answers are the application's, written with the `extra` it
+  chooses; `always_headers_of` is how they get the same lines without a second copy of them. (A layer that wrote into the application's
+  answers would be a callback around them, which §2 rules out.)
+* **What is refused, at declaration, with a rule tag.** `always_headers_take(lines)` answers 0, or the code of what is wrong, and
+  `always_headers_rule(code)` the tag of that code; `always_headers` traps on a code that is not 0, at start-up, as `error_form` does on a
+  template it does not take (§15: the program's mistake, found when the API is declared, and asked first by an application that reads its
+  lines from its configuration):
+  * **`web.headers.syntax` (1):** not lines `http.valid_extra` takes (a line with no `:`, a name that is not a token, a bare CR or LF, a
+    blank line, a NUL);
+  * **`web.headers.reserved` (2):** a name the layer writes itself, in any case: `Content-Type`, `Content-Length`, `Connection` and
+    `Transfer-Encoding` (the head writers' own: two `Content-Length`s are a malformed response, RFC 9112 §6.3), `Allow` (the 405's and the
+    204's) and `WWW-Authenticate` (the 401's and 403's). Each is a fact of the answer it is on, which a line declared for every answer
+    would contradict;
+  * **`web.headers.duplicate` (3):** one name twice, in any case. HTTP allows a field line to be repeated where its value is a list,
+    and that is the same as one line with the values joined by commas (RFC 9110 §5.3); the exception, `Set-Cookie`, has no place on a
+    refusal. *Choice:* one line per name, so that a name given twice is read as the mistake it most likely is. *The RFCs are cited from
+    memory, as in §16 and §17: the session's network did not reach `rfc-editor.org`.*
+* **The document does not describe them.** OpenAPI describes headers per response (`headers` of a Response Object); a line on every
+  answer would be written into every response the document declares, the layer's refusals and the shared problem response included, for
+  no reader that needs it (Schemathesis does not check a header the document does not declare). *Choice:* not written.
+* **Records:** `17, text_off, text_len, 0, 0, 0, 0, 0`; the latest is the declaration (an empty text is none). The writers of the
+  layer's answers read it with one scan of the records, as `form_of` does, only when they write an answer.
+
+### 18.3 Held to (fixed before the code)
+
+* **Nothing changes without a declaration:** every unit test of §9 to §17 unchanged and passing, the end-to-end suites passing, the
+  served documents and authority reports unchanged.
+* **Unit tests** in `tests/always_test.cho`: each answer of the layer, whole, with the lines after its own (`dispatch`'s 404, 405 plain
+  and in a form, 204, 422 plain and in a form; `guard`'s 401 both ways and 403; `check_body`'s 415, 400 and 422 plain and in a form);
+  a route found leaves `out` empty; `unauthorized` and `forbidden` unchanged; a later declaration replaces, `""` clears, and
+  `always_headers_of` reads back; what `always_headers_take` takes and refuses, with each code and its tag.
+* **On a socket:** `examples/guarded` declares the three lines above and puts them on its own answers with `always_headers_of`;
+  `tests/guarded_e2e.py` checks that every answer it sees (200, 202, 401, 403, 404, 405, 204) carries each of them once.
+* **Mutants** of the new code, each caught by a unit test and listed in §18.5.
+
+### 18.4 Not in it
+
+Lines per operation (one set for the API); lines that depend on the request (a request id, an `Access-Control-Allow-Origin` that
+echoes the `Origin`); the writers without an `Api` (above); describing the lines in the document; the 413 and the other answers
+`http.server` writes before the application sees a request.
+
+### 18.5 As built, and what was shown
+
+* In `src/refusals.cho` (542 lines): `always_headers`, `always_headers_of`, `always_headers_take`, `always_headers_rule` and `with_always`,
+  which joins the layer's own lines and the API's; `answer_refusal` (the 404, 401, 403, 400, 415 and the 405 in a form), `answer_listed`
+  (a 422 in a form) and `check_body`'s plain 422 write through it. In `src/web.cho` (1,879 lines): `dispatch`'s 204 and plain 405, and
+  `answer_parameters` (the plain 422 of a parameter), which takes the lines as an `extra` now. Every `extra` the layer passes is empty or
+  ends in CRLF, so the two are joined as they are; the 405 in a form passes its `Allow` alone to `answer_refusal`, which adds the API's
+  lines once. `scripts/publish.sh` republished the store.
+* **Unit tests, four, in `tests/always_test.cho`:** `test_every_answer_of_the_layer_carries_the_lines_after_its_own` (the 404, the 405,
+  the 422 of a parameter, the 204, the 401 both ways, the 403, the 415, the 400 and the 422 of a body, each whole; a route found, plain and
+  with a body, leaves `out` empty; `unauthorized` unchanged), `test_every_refusal_in_a_form_carries_the_lines` (the 405, both 422s and
+  the 401 in a form), `test_a_later_declaration_replaces_and_an_empty_one_clears` (lines that end in CRLF too) and
+  `test_what_always_headers_takes_and_refuses_by_rule` (7 taken, among them names that contain a reserved one; 7 refused by syntax, 7 as
+  reserved in any case, 3 duplicates in any case and in any position; each tag). The 51 tests of the other three files pass unchanged; CI
+  runs the new file.
+* **On a socket:** `examples/guarded` declares `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Referrer-Policy:
+  no-referrer` and passes `always_headers_of` to its own `server.reply_with`. `tests/guarded_e2e.py` (10 tests, one new) checks every
+  answer it receives for each line exactly once, and one answer of each status: 200, 202, 401, 403, 404, 405 and 204. With the lines
+  dropped from `with_always` (a mutant), the suite fails on the 401, 403 and 404. The served document and `docs/authority-guarded.json`
+  are unchanged.
+* **Nothing else changed:** `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `pgen`'s output, `tests/mounted_e2e.py`
+  (10; Schemathesis 540 cases) and `tests/formed_e2e.py` (14; 620 and 625) pass, and the six authority reports are unchanged.
+* **Mutants, 26, each caught by a unit test:** the lines left off a refusal, a refusal in a form, a 422 in a form, a body's plain 422, the
+  204, the plain 405 and a parameter's plain 422; the lines twice on the 405 in a form; the lines written before the layer's own; the
+  layer's own lines dropped; the first declaration read instead of the latest; reserved names not refused, and each of the six names
+  alone; duplicates not refused; names compared in their case; a prefix taken as the same name; only the first line compared for
+  duplicates; only the first line checked; syntax not checked; two tags swapped. **A 27th, a refused declaration taken (no trap), is not
+  caught by a unit test:** a trap ends `cancho test`, so the trap is shown by hand. A copy of `examples/guarded` that declares `Allow:
+  GET` exits with status 132 (SIGILL) at start-up, and with the mutant it starts and listens. The decision itself
+  (`always_headers_take`) is unit-tested. The first build added a CRLF between the layer's lines and the API's when the layer's lacked
+  one; the mutant that left it out survived, because no `extra` the layer passes lacks one, and the branch was removed.
+* **What it costs** was not measured: an answer the layer writes scans the records once more for the lines and copies them; a request
+  that goes through is unchanged.

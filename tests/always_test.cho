@@ -1,0 +1,282 @@
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.test;
+import schema;
+import web;
+
+// Header lines on every answer the layer writes (`docs/design.md` section 18): each answer of `dispatch`, `guard` and `check_body`,
+// whole, head included, written out from the declarations; and what `always_headers` takes and refuses.
+
+fn lines() -> [] &static [byte] {
+    return "X-Content-Type-Options: nosniff\r\nCache-Control: no-store";
+}
+
+// /items         GET ?limit 1..9 (open), POST a body {"name": 1..8 characters} (open)
+// /items/:id     GET, the `admin` scheme
+fn always_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    var s = schema.empty(heap);
+    let (s1, small) = schema.new_int(heap, s, 1, 9);
+    let (s2, name) = schema.new_string(heap, s1, 1, 8);
+    let (s3, item) = schema.new_object(heap, s2, true);
+    s = schema.add_field(heap, s3, item, "name", name, true);
+    var api = web.empty(heap);
+    api = web.bearer_scheme(heap, api, "admin", "");
+    api = web.bearer_scheme(heap, api, "ingest", "");
+    let (a1, list) = web.operation(heap, api, "GET", "/items", "listItems");
+    api = web.query_param(heap, a1, list, "limit", small, false);
+    api = web.no_auth(heap, api, list);
+    let (a2, one) = web.operation(heap, api, "GET", "/items/:id", "getItem");
+    api = web.path_param(heap, a2, one, "id", small);
+    api = web.require(heap, api, one, "admin");
+    let (a3, create) = web.operation(heap, api, "POST", "/items", "createItem");
+    api = web.body(heap, a3, create, item);
+    api = web.no_auth(heap, api, create);
+    return (api, s);
+}
+
+fn formed[&h](heap: &!h Heap, api: web.Api) -> [heap] web.Api {
+    return web.error_form(heap, api, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"details\":${errors}}}");
+}
+
+// What the layer answers for the request head `raw` and its `body`: `dispatch`, then `guard`, then `check_body`, the first that answers;
+// or `#` and the route id, followed by whatever was written to `out` (nothing, for a request that went through).
+fn answered[&h, &a, &s, &r, &b](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], body: &b [byte]) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    let params = box_slice(heap, 2 * web.most_params(api) + 2, 0);
+    let args = box_slice(heap, web.most_args(api), 0);
+    let scratch = box_slice(heap, 64, byte_of(0));
+    let tape = box_slice(heap, 64, 0);
+    let slots = box_slice(heap, schema.slot_count(sc), 0);
+    let errs = box_slice(heap, schema.errors_len(8), 0);
+    var tokens = web.token(heap, web.tokens_empty(heap), "admin", "s3cret");
+    tokens = web.token(heap, tokens, "ingest", "other");
+    var out = buffer.empty(heap, 64);
+    var id = 0;
+    borrow mut table as &!tw in {
+        test.assert(http.parse(raw, contents(tw)) >= 0);
+        borrow mut params as &!pw in {
+            borrow mut args as &!aw in {
+                borrow mut scratch as &!cw in {
+                    let (routed, found) = web.dispatch(heap, api, sc, raw, contents(tw), contents(pw), contents(aw), contents(cw), out, true);
+                    out = routed;
+                    id = found;
+                }
+            }
+        }
+        if id > 0 {
+            borrow tokens as &kr in {
+                let (gated, allowed) = web.guard(heap, api, kr, raw, contents(tw), id, out, true);
+                out = gated;
+                if !allowed {
+                    id = 0 - 1;
+                }
+            }
+        }
+        if id > 0 {
+            borrow mut tape as &!pw in {
+                borrow mut slots as &!uw in {
+                    borrow mut errs as &!ew in {
+                        let (judged, good) = web.check_body(heap, api, sc, id, raw, contents(tw), body, contents(pw), contents(uw), contents(ew), out, true);
+                        out = judged;
+                        if !good {
+                            id = 0 - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var result = buffer.empty(heap, 64);
+    if id > 0 {
+        result = buffer.push_nat(heap, buffer.append(heap, result, "#"), id);
+    }
+    borrow out as &ob in {
+        result = buffer.append(heap, result, buffer.bytes(ob));
+    }
+    buffer.drop(heap, out);
+    web.tokens_drop(heap, tokens);
+    unbox_slice(heap, errs);
+    unbox_slice(heap, slots);
+    unbox_slice(heap, tape);
+    unbox_slice(heap, scratch);
+    unbox_slice(heap, args);
+    unbox_slice(heap, params);
+    unbox_slice(heap, table);
+    return result;
+}
+
+// An answer with a body: the head `http.respond_head_with` writes, with `extra` as its lines, then `body`.
+fn whole[&h, &r, &c, &x, &b](heap: &!h Heap, status_line: &r [byte], content_type: &c [byte], extra: &x [byte], body: &b [byte]) -> [heap] buffer.Buffer {
+    var w = buffer.append(heap, buffer.empty(heap, 256), "HTTP/1.1 ");
+    w = buffer.append(heap, w, status_line);
+    w = buffer.append(heap, w, "\r\nContent-Type: ");
+    w = buffer.append(heap, w, content_type);
+    w = buffer.append(heap, w, "\r\nContent-Length: ");
+    w = buffer.push_nat(heap, w, len(body));
+    w = buffer.append(heap, w, "\r\nConnection: keep-alive\r\n");
+    w = buffer.append(heap, w, extra);
+    w = buffer.append(heap, w, "\r\n\r\n");
+    return buffer.append(heap, w, body);
+}
+
+fn is[&h, &a, &s, &r, &b, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], body: &b [byte], want: &w buffer.Buffer) -> [heap] int {
+    let got = answered(heap, api, sc, raw, body);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), buffer.bytes(want)));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+fn answers[&h, &a, &s, &r, &b, &l, &c, &x, &y](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], body: &b [byte], status_line: &l [byte], content_type: &c [byte], extra: &x [byte], want_body: &y [byte]) -> [heap] int {
+    let want = whole(heap, status_line, content_type, extra, want_body);
+    borrow want as &wb in {
+        is(heap, api, sc, raw, body, wb);
+    }
+    buffer.drop(heap, want);
+    return 0;
+}
+
+fn problem() -> [] &static [byte] {
+    return "application/problem+json";
+}
+
+fn test_every_answer_of_the_layer_carries_the_lines_after_its_own[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = always_api(heap);
+    let api = web.always_headers(heap, a, lines());
+    borrow api as &ar in {
+        borrow s as &sr in {
+            test.assert(bytes.equal(web.always_headers_of(ar), lines()));
+            // dispatch: the 404, the 405 (after `Allow`), the 422 of a parameter, the 204 of an `OPTIONS`.
+            answers(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", "", "404 Not Found", problem(), lines(), "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            answers(heap, ar, sr, "PUT /items HTTP/1.0\r\n\r\n", "", "405 Method Not Allowed", "application/json", "Allow: GET, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"error\":\"method not allowed\"}");
+            answers(heap, ar, sr, "GET /items?limit=0 HTTP/1.0\r\n\r\n", "", "422 Unprocessable Content", problem(), lines(), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/query/limit\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}]}");
+            let options = buffer.append(heap, buffer.empty(heap, 128), "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nAllow: GET, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\r\n");
+            borrow options as &ob in {
+                is(heap, ar, sr, "OPTIONS /items HTTP/1.0\r\n\r\n", "", ob);
+            }
+            buffer.drop(heap, options);
+            // guard: the 401 twice (after `WWW-Authenticate`) and the 403.
+            answers(heap, ar, sr, "GET /items/5 HTTP/1.0\r\n\r\n", "", "401 Unauthorized", problem(), "WWW-Authenticate: Bearer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"type\":\"about:blank\",\"title\":\"Unauthorized\",\"status\":401,\"detail\":\"send Authorization: Bearer <token>\"}");
+            answers(heap, ar, sr, "GET /items/5 HTTP/1.0\r\nAuthorization: Bearer nope\r\n\r\n", "", "401 Unauthorized", problem(), "WWW-Authenticate: Bearer error=\"invalid_token\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"type\":\"about:blank\",\"title\":\"Unauthorized\",\"status\":401,\"detail\":\"the bearer token is not valid\"}");
+            answers(heap, ar, sr, "GET /items/5 HTTP/1.0\r\nAuthorization: Bearer other\r\n\r\n", "", "403 Forbidden", problem(), "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"this token may not call this operation\"}");
+            // check_body: the 415, the 400, the 422.
+            answers(heap, ar, sr, "POST /items HTTP/1.0\r\n\r\n", "{\"name\":\"a\"}", "415 Unsupported Media Type", problem(), lines(), "{\"type\":\"about:blank\",\"title\":\"Unsupported Media Type\",\"status\":415,\"detail\":\"send Content-Type: application/json\"}");
+            answers(heap, ar, sr, "POST /items HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", "{\"name\":", "400 Bad Request", problem(), lines(), "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"unexpected end of input at byte 8\"}");
+            answers(heap, ar, sr, "POST /items HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", "{\"name\":\"\"}", "422 Unprocessable Content", problem(), lines(), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/name\",\"code\":\"min_length\",\"detail\":\"is too short\"}]}");
+            // A request that goes through has nothing written for it: the application's answer is its own.
+            let through = buffer.append(heap, buffer.empty(heap, 8), "#1");
+            borrow through as &tb in {
+                is(heap, ar, sr, "GET /items?limit=3 HTTP/1.0\r\n\r\n", "", tb);
+            }
+            buffer.drop(heap, through);
+            let created = buffer.append(heap, buffer.empty(heap, 8), "#3");
+            borrow created as &cb in {
+                is(heap, ar, sr, "POST /items HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", "{\"name\":\"a\"}", cb);
+            }
+            buffer.drop(heap, created);
+        }
+    }
+    // The writers the application calls with no `Api` are as they were.
+    let bare = web.unauthorized(heap, buffer.empty(heap, 64), true, false);
+    borrow bare as &bb in {
+        test.assert(bytes.equal(buffer.bytes(bb), "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/problem+json\r\nContent-Length: 104\r\nConnection: keep-alive\r\nWWW-Authenticate: Bearer\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Unauthorized\",\"status\":401,\"detail\":\"send Authorization: Bearer <token>\"}"));
+    }
+    buffer.drop(heap, bare);
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn test_every_refusal_in_a_form_carries_the_lines[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = always_api(heap);
+    let api = web.always_headers(heap, formed(heap, a), lines());
+    borrow api as &ar in {
+        borrow s as &sr in {
+            answers(heap, ar, sr, "PUT /items HTTP/1.0\r\n\r\n", "", "405 Method Not Allowed", "application/json", "Allow: GET, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"error\":{\"status\":405,\"message\":\"method not allowed\",\"details\":[]}}");
+            answers(heap, ar, sr, "GET /items?limit=0 HTTP/1.0\r\n\r\n", "", "422 Unprocessable Content", "application/json", lines(), "{\"error\":{\"status\":422,\"message\":\"/query/limit: is below the minimum\",\"details\":[{\"pointer\":\"/query/limit\",\"message\":\"is below the minimum\"}]}}");
+            answers(heap, ar, sr, "GET /items/5 HTTP/1.0\r\n\r\n", "", "401 Unauthorized", "application/json", "WWW-Authenticate: Bearer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store", "{\"error\":{\"status\":401,\"message\":\"send Authorization: Bearer <token>\",\"details\":[]}}");
+            answers(heap, ar, sr, "POST /items HTTP/1.0\r\nContent-Type: application/json\r\n\r\n", "{\"name\":\"\"}", "422 Unprocessable Content", "application/json", lines(), "{\"error\":{\"status\":422,\"message\":\"/name: is too short\",\"details\":[{\"pointer\":\"/name\",\"message\":\"is too short\"}]}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// A later declaration replaces an earlier one, an empty one declares none, and a line that ends in CRLF is not given a second.
+fn test_a_later_declaration_replaces_and_an_empty_one_clears[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = always_api(heap);
+    var api = web.always_headers(heap, a, lines());
+    api = web.always_headers(heap, api, "Referrer-Policy: no-referrer\r\n");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            test.assert(bytes.equal(web.always_headers_of(ar), "Referrer-Policy: no-referrer\r\n"));
+            answers(heap, ar, sr, "PUT /items HTTP/1.0\r\n\r\n", "", "405 Method Not Allowed", "application/json", "Allow: GET, POST, OPTIONS\r\nReferrer-Policy: no-referrer", "{\"error\":\"method not allowed\"}");
+            answers(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", "", "404 Not Found", problem(), "Referrer-Policy: no-referrer", "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+        }
+    }
+    api = web.always_headers(heap, api, "");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            test.assert_eq(len(web.always_headers_of(ar)), 0);
+            let bare = buffer.append(heap, buffer.empty(heap, 160), "HTTP/1.1 404 Not Found\r\nContent-Type: application/problem+json\r\nContent-Length: 80\r\nConnection: keep-alive\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+            borrow bare as &bb in {
+                is(heap, ar, sr, "GET /nope HTTP/1.0\r\n\r\n", "", bb);
+            }
+            buffer.drop(heap, bare);
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn takes[&l](lines_in: &l [byte], want: int) -> [] int {
+    test.assert_eq(web.always_headers_take(lines_in), want);
+    return 0;
+}
+
+fn test_what_always_headers_takes_and_refuses_by_rule[&h](heap: &!h Heap) -> [heap] int {
+    takes("", 0);
+    takes("X-A: 1", 0);
+    takes("X-A: 1\r\n", 0);
+    takes("X-A: 1\r\nX-B: 2", 0);
+    takes("X-A: a: b", 0);
+    takes("Content-Typo: x\r\nAllowed: y\r\nX-Allow: z", 0);
+    takes(lines(), 0);
+    // web.headers.syntax
+    takes("X-A", 1);
+    takes("X-A: 1\r\n\r\n", 1);
+    takes("X-A: 1\nX-B: 2", 1);
+    takes("X A: 1", 1);
+    takes(": 1", 1);
+    takes("X-A: 1\r\nbad", 1);
+    takes("X-A: a\0b", 1);
+    // web.headers.reserved, in any case and in any line
+    takes("Content-Type: text/plain", 2);
+    takes("content-length: 1", 2);
+    takes("Connection: close", 2);
+    takes("TRANSFER-ENCODING: chunked", 2);
+    takes("Allow: GET", 2);
+    takes("www-authenticate: Bearer", 2);
+    takes("X-A: 1\r\nAllow: GET", 2);
+    // web.headers.duplicate, in any case
+    takes("X-A: 1\r\nx-a: 2", 3);
+    takes("X-A: 1\r\nX-B: 2\r\nX-A: 3", 3);
+    takes("X-B: 2\r\nX-A: 1\r\nX-A: 3", 3);
+    test.assert(bytes.equal(web.always_headers_rule(1), "web.headers.syntax"));
+    test.assert(bytes.equal(web.always_headers_rule(2), "web.headers.reserved"));
+    test.assert(bytes.equal(web.always_headers_rule(3), "web.headers.duplicate"));
+    test.assert_eq(len(web.always_headers_rule(0)), 0);
+    test.assert_eq(len(web.always_headers_rule(4)), 0);
+    // No `always_headers` declared: none read back.
+    let (api, s) = always_api(heap);
+    borrow api as &ar in {
+        test.assert_eq(len(web.always_headers_of(ar)), 0);
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
