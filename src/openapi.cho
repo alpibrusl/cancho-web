@@ -337,9 +337,25 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
             buffer.drop(heap, status);
             o = json.begin_object(heap, o);
             let node = rec(api, i, 5);
-            if node == 0 - 2 {
+            if node == 0 - 2 || node == 0 - 5 && form_of(api, op) < 0 {
                 o = json.put_key(heap, o, "$ref");
                 o = json.put_string(heap, o, "#/components/responses/Problem");
+            } else if node == 0 - 5 {
+                o = json.put_key(heap, o, "description");
+                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+                let f = form_of(api, op);
+                o = json.put_key(heap, o, "content");
+                o = json.begin_object(heap, o);
+                o = json.put_key(heap, o, text_of(api, rec(api, f, 2), rec(api, f, 3)));
+                o = json.begin_object(heap, o);
+                o = json.put_key(heap, o, "schema");
+                let derived = refusal_schema(heap, api, op, rec(api, i, 2));
+                borrow derived as &db in {
+                    o = json.put_fragment(heap, o, buffer.bytes(db));
+                }
+                buffer.drop(heap, derived);
+                o = json.end_object(heap, o);
+                o = json.end_object(heap, o);
             } else if node == 0 - 3 {
                 o = json.put_key(heap, o, "$ref");
                 o = json.put_string(heap, o, "#/components/responses/Error");
@@ -381,6 +397,180 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
     }
     o = json.end_object(heap, o);
     return json.end_object(heap, o);
+}
+
+// ---------------------------------------------------------------------
+// The JSON Schema of an error form (`docs/design.md` §15): what the layer writes, read from the template that writes it
+// ---------------------------------------------------------------------
+
+// The schema of the body of `op`'s refusal with `status`, in its form (which it has).
+fn refusal_schema[&h, &a](heap: &!h Heap, api: &a Api, op: int, status: int) -> [heap] buffer.Buffer {
+    let f = form_of(api, op);
+    let template = text_of(api, rec(api, f, 4), rec(api, f, 5));
+    let r = item_of(api, op);
+    if r >= 0 {
+        return template_schema(heap, template, false, status, text_of(api, rec(api, r, 2), rec(api, r, 3)));
+    }
+    return template_schema(heap, template, false, status, default_item());
+}
+
+// The schema of what `template` writes (a form, or an `item`), `status` its `${status}` and `item` the template of its `${errors}`.
+fn template_schema[&h, &t, &i](heap: &!h Heap, template: &t [byte], is_item: bool, status: int, item: &i [byte]) -> [heap] buffer.Buffer {
+    let (j, ok) = template_json(heap, template, is_item);
+    var w = json.writer(heap, 256);
+    borrow j as &jb in {
+        let src = buffer.bytes(jb);
+        let tape = box_slice(heap, json.tape_len(src), 0);
+        borrow mut tape as &!tw in {
+            if ok && json.parse(src, contents(tw)) > 0 {
+                w = derive(heap, w, src, contents(tw), 0, status, item);
+            } else {
+                // not reached: `error_form` and `error_item` take no template that is not JSON
+                w = json.begin_object(heap, w);
+                w = json.end_object(heap, w);
+            }
+        }
+        unbox_slice(heap, tape);
+    }
+    buffer.drop(heap, j);
+    return json.finish(w);
+}
+
+// The key at tape node `k`, decoded.
+fn key_of[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int], k: int) -> [heap] buffer.Buffer {
+    let n = json.string_length(src, tape, k);
+    var b = buffer.empty(heap, n + 1);
+    if n > 0 {
+        let raw = box_slice(heap, n, byte_of(0));
+        borrow mut raw as &!rw in {
+            json.string_into(src, tape, k, contents(rw));
+            b = buffer.append(heap, b, contents(rw));
+        }
+        unbox_slice(heap, raw);
+    }
+    return b;
+}
+
+fn put_const[&h, &f](heap: &!h Heap, w: json.Writer, fragment: &f [byte]) -> [heap] json.Writer {
+    var o = json.begin_object(heap, w);
+    o = json.put_key(heap, o, "const");
+    o = json.put_fragment(heap, o, fragment);
+    return json.end_object(heap, o);
+}
+
+// The schema of the value at tape node `at` of a template's JSON text (`template_json`): an object's keys are all required and no
+// other is allowed, an array has exactly its items, a string with a hole is any string, `"${status}"` is the status and `"${errors}"`
+// the array of `item`s, and anything else is itself (`const`).
+fn derive[&h, &s, &t, &i](heap: &!h Heap, w: json.Writer, src: &s [byte], tape: &t [int], at: int, status: int, item: &i [byte]) -> [heap] json.Writer {
+    let kind = json.kind(tape, at);
+    var o = w;
+    if kind == json.kind_object() {
+        o = json.begin_object(heap, o);
+        o = json.put_key(heap, o, "type");
+        o = json.put_string(heap, o, "object");
+        o = json.put_key(heap, o, "properties");
+        o = json.begin_object(heap, o);
+        var k = at + 1;
+        var left = json.count(tape, at);
+        while left > 0 {
+            let key = key_of(heap, src, tape, k);
+            borrow key as &kb in {
+                o = json.put_key(heap, o, buffer.bytes(kb));
+            }
+            buffer.drop(heap, key);
+            o = derive(heap, o, src, tape, k + 1, status, item);
+            k = json.skip(tape, k + 1);
+            left = left - 1;
+        }
+        o = json.end_object(heap, o);
+        o = json.put_key(heap, o, "required");
+        o = json.begin_array(heap, o);
+        k = at + 1;
+        left = json.count(tape, at);
+        while left > 0 {
+            let key = key_of(heap, src, tape, k);
+            borrow key as &kb in {
+                o = json.put_string(heap, o, buffer.bytes(kb));
+            }
+            buffer.drop(heap, key);
+            k = json.skip(tape, k + 1);
+            left = left - 1;
+        }
+        o = json.end_array(heap, o);
+        o = json.put_key(heap, o, "additionalProperties");
+        o = json.put_bool(heap, o, false);
+        return json.end_object(heap, o);
+    }
+    if kind == json.kind_array() {
+        let n = json.count(tape, at);
+        o = json.begin_object(heap, o);
+        o = json.put_key(heap, o, "type");
+        o = json.put_string(heap, o, "array");
+        o = json.put_key(heap, o, "prefixItems");
+        o = json.begin_array(heap, o);
+        var e = at + 1;
+        var left = n;
+        while left > 0 {
+            o = derive(heap, o, src, tape, e, status, item);
+            e = json.skip(tape, e);
+            left = left - 1;
+        }
+        o = json.end_array(heap, o);
+        o = json.put_key(heap, o, "minItems");
+        o = json.put_int(heap, o, n);
+        o = json.put_key(heap, o, "maxItems");
+        o = json.put_int(heap, o, n);
+        return json.end_object(heap, o);
+    }
+    if kind == json.kind_string() {
+        let raw = json.string_view(src, tape, at);
+        if bytes.equal(raw, "${status}") {
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "const");
+            o = json.put_int(heap, o, status);
+            return json.end_object(heap, o);
+        }
+        if bytes.equal(raw, "${errors}") {
+            o = json.begin_object(heap, o);
+            o = json.put_key(heap, o, "type");
+            o = json.put_string(heap, o, "array");
+            o = json.put_key(heap, o, "items");
+            let one = template_schema(heap, item, true, status, "");
+            borrow one as &ob in {
+                o = json.put_fragment(heap, o, buffer.bytes(ob));
+            }
+            buffer.drop(heap, one);
+            return json.end_object(heap, o);
+        }
+        var i = 0;
+        while i < len(raw) {
+            if int_of(raw[i]) == 36 {
+                o = json.begin_object(heap, o);
+                o = json.put_key(heap, o, "type");
+                o = json.put_string(heap, o, "string");
+                return json.end_object(heap, o);
+            }
+            i = i + 1;
+        }
+        // the string as written: its escapes are JSON's already
+        var quoted = buffer.push(heap, buffer.append(heap, buffer.push(heap, buffer.empty(heap, len(raw) + 2), byte_of(34)), raw), byte_of(34));
+        borrow quoted as &qb in {
+            o = put_const(heap, o, buffer.bytes(qb));
+        }
+        buffer.drop(heap, quoted);
+        return o;
+    }
+    if kind == json.kind_int() || kind == json.kind_float() {
+        // a number's node holds where its text is (`std.json`'s tape)
+        return put_const(heap, o, src[tape[3 * at + 1]..tape[3 * at + 2]]);
+    }
+    if kind == json.kind_true() {
+        return put_const(heap, o, "true");
+    }
+    if kind == json.kind_false() {
+        return put_const(heap, o, "false");
+    }
+    return put_const(heap, o, "null");
 }
 
 // `"paths": { ... }`: each distinct path of a documented operation once, in the order
