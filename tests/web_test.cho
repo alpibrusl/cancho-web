@@ -1722,6 +1722,39 @@ fn test_the_built_in_item_a_message_twice_and_the_status_of_guard[&h](heap: &!h 
     return 0;
 }
 
+// An error at the root of a body (an array where an object is wanted): its pointer is "" everywhere a pointer is written, and the
+// sentence names it `body`.
+fn test_an_error_at_the_root_of_a_body_is_named_body_in_the_sentence[&h](heap: &!h Heap) -> [heap] int {
+    let (plain, s0) = body_api(heap);
+    borrow plain as &pr in {
+        borrow s0 as &sr in {
+            body_is(heap, pr, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]", "422|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"\",\"code\":\"type\",\"detail\":\"has the wrong type\"}]}");
+        }
+    }
+    web.drop(heap, plain);
+    schema.drop(heap, s0);
+    let (api, s) = body_formed_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            body_is(heap, ar, sr, 1, "POST /users HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]", "422|application/json; charset=utf-8|{\"error\":\"body: has the wrong type\"}");
+            body_is(heap, ar, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n\"Ada\"", "422|application/json|{\"error\":{\"status\":422,\"message\":\"body: has the wrong type\",\"errors\":[{\"field\":\"\",\"issue\":\"has the wrong type\",\"code\":\"type\"}]}}");
+            body_is(heap, ar, sr, 3, "PATCH /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull", "422|application/json|{\"error\":{\"status\":422,\"message\":\"body: has the wrong type\",\"errors\":[{\"at\":\"\"}]}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    let (api0, s1) = body_api(heap);
+    let built_in = web.error_form(heap, api0, 0 - 1, "application/json", "{\"message\":\"$\",\"errors\":${errors}}");
+    borrow built_in as &br in {
+        borrow s1 as &sr in {
+            body_is(heap, br, sr, 2, "PUT /users/5 HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n7", "422|application/json|{\"message\":\"body: has the wrong type\",\"errors\":[{\"pointer\":\"\",\"message\":\"has the wrong type\"}]}");
+        }
+    }
+    web.drop(heap, built_in);
+    schema.drop(heap, s1);
+    return 0;
+}
+
 fn takes[&h, &t](heap: &!h Heap, template: &t [byte], item: bool, want: bool) -> [heap] int {
     test.assert(web.form_takes(heap, template, item) == want);
     return 0;

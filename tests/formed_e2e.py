@@ -119,6 +119,16 @@ class InTheDeclaredShape(unittest.TestCase):
             self.assertEqual(error["details"], [{"field": p, "issue": i} for p, i in zip(SEVERAL_POINTERS, SEVERAL_ISSUES)])
             self.assertEqual(error["message"], "; ".join("%s: %s" % pi for pi in zip(SEVERAL_POINTERS, SEVERAL_ISSUES)))
 
+    def test_an_error_at_the_root_of_a_body_is_named_body_in_the_message(self):
+        # Its pointer is RFC 6901's root, "", in the form's list and in problem+json; the sentence names it `body`.
+        status, r, body = asked(FORMED, "POST", "/notes", b'[]', JSON)
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(body), {"error": {"status": 422, "message": "body: has the wrong type",
+                                                      "details": [{"field": "", "issue": "has the wrong type"}]}})
+        status, r, body = asked(PLAIN, "POST", "/notes", b'[]', JSON)
+        self.assertEqual((status, r.getheader("Content-Type")), (422, PROBLEM))
+        self.assertEqual(json.loads(body)["errors"], [{"pointer": "", "code": "type", "detail": "has the wrong type"}])
+
     def test_a_wrong_content_type_is_a_415_in_the_form(self):
         for content_type in [None, "text/plain", "application/jsonx"]:
             status, r, body = asked(FORMED, "POST", "/notes", b'{"text":"hi"}', content_type)

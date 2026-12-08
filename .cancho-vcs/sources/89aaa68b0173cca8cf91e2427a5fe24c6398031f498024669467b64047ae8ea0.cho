@@ -2923,7 +2923,8 @@ fn answer_refusal[&h, &a, &t, &d, &x](heap: &!h Heap, api: &a Api, op: int, out:
 }
 
 // A 422 of `op` in its form, which it has: the errors of `ptrs` and `list`, and as the message the sentence of them,
-// `/query/limit: is below the minimum; /name: is too short`.
+// `/query/limit: is below the minimum; /name: is too short`. An error at the body's root (its pointer "") is named `body` in the
+// sentence, `body: has the wrong type`; `${pointer}` keeps "".
 fn answer_listed[&h, &a, &p, &l](heap: &!h Heap, api: &a Api, op: int, out: buffer.Buffer, status: int, ptrs: &p [byte], list: &l vec.Vec[int], keep: bool) -> [heap] buffer.Buffer {
     var sentence = buffer.empty(heap, 128);
     var k = 0;
@@ -2932,7 +2933,11 @@ fn answer_listed[&h, &a, &p, &l](heap: &!h Heap, api: &a Api, op: int, out: buff
             sentence = buffer.append(heap, sentence, "; ");
         }
         let at = vec.get(list, k);
-        sentence = buffer.append(heap, sentence, ptrs[at..at + vec.get(list, k + 1)]);
+        if vec.get(list, k + 1) == 0 {
+            sentence = buffer.append(heap, sentence, "body");
+        } else {
+            sentence = buffer.append(heap, sentence, ptrs[at..at + vec.get(list, k + 1)]);
+        }
         sentence = buffer.append(heap, sentence, ": ");
         sentence = buffer.append(heap, sentence, code_message_of(vec.get(list, k + 2)));
         k = k + 3;

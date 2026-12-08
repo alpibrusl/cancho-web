@@ -949,7 +949,13 @@ the application **[read, `cancho/packages/http-server/server.cho`, `refuse_with`
   call and its clients see nothing change.
 * **With a form, every refusal is in it:** the operation's own form, else the API's default (§13), with the same information a client
   of the problem document gets: the status, a message (the 415's and the 400's `detail`; for a 422, the errors as one sentence, as §13's
-  422 of parameters), and the list of errors, each a JSON Pointer and its message (and code).
+  422 of parameters), and the list of errors, each a JSON Pointer and its message (and code). An error at the body's root (a body that
+  is an array where the node is an object) has the pointer `""` (RFC 6901's root) in `${pointer}` and in problem+json, and is named
+  `body` in the sentence: `body: has the wrong type`, not `: has the wrong type`. *Choice:* the sentence's, in this layer, because
+  `cancho-schema` writes the pointer and no sentence (`schema.pointer`, `schema.problem`); not `/`, which is the pointer of a member
+  named `""`; not left out, because a root error can stand beside others (an array's `min_items` or `max_items` is recorded and its
+  items are still checked) **[read, `cancho-schema/src/schema.cho` at `SCHEMA_REV`, `pointer`, `problem`, `check`]**, and every other
+  pointer begins with `/`, so the word cannot be read as one.
 * **Two more holes in a form, and the form of one error.** A form's template is a JSON value. `$`, inside a string, is the message (as in
   §13; every `$` is, so a template may say it twice). Two holes stand where a value stands, outside any string: `${status}`, the status
   as a number, and `${errors}`, the list of errors as a JSON array (`[]` for a refusal that has none: the 404, the 405, the 401, the 403,
@@ -1013,20 +1019,23 @@ contract test's job.
   PostgreSQL; Schemathesis 663 cases), the same with `USERS_PG=1` (35; 608) and with a pool of 2 (35; 669), against a throwaway
   PostgreSQL 16; `tests/guarded_e2e.py` (9) and `tests/mounted_e2e.py` (7; 515) pass; the served documents of `users` and `users_pg` are
   the committed ones byte for byte (`tests/e2e.py` compares them); the five authority reports are unchanged.
-* **Unit tests, six new (40 in all):** `test_a_body_without_a_form_is_answered_as_before` (the 415 three ways, the 400, the README's 422
+* **Unit tests, seven new (41 in `tests/web_test.cho`):** `test_a_body_without_a_form_is_answered_as_before` (the 415 three ways, the
+  400, the README's 422
   of four errors byte for byte, good bodies and their slots, an empty optional body, an empty required one, an operation with no body),
   `test_a_body_is_refused_in_the_form_of_its_operation` (an operation's own form and item against the API's, every refusal with its
   status and list, a pointer into an array and a key with a quote escaped), `test_a_parameter_and_a_body_refusal_of_one_operation_have_one_shape`
   (and the 404 and 405 with their status and `[]`), `test_the_built_in_item_a_message_twice_and_the_status_of_guard`,
   `test_what_a_form_and_an_item_may_be` (10 templates taken, 22 refused) and `test_a_refusal_is_documented_in_the_form_of_its_operation`
   (every kind of value, a key with an escape, two statuses, an operation's own media type, and without a form the document of
-  `respond_problem` byte for byte). A `required` error is listed before the others of its object (`schema.validate`'s order), which the
-  first expectation written here had the other way.
-* **On a socket:** `examples/formed` and `tests/formed_e2e.py`, 11 tests, both copies; Schemathesis 496 and 550 cases in the last run,
-  none failing. **The served document is the contract:** with `respond_refusal` writing the problem response in spite of the form (a
+  `respond_problem` byte for byte) and `test_an_error_at_the_root_of_a_body_is_named_body_in_the_sentence` (an array, a string,
+  `null` and a number where an object is wanted: `""` in problem+json, in an item and in the built-in one, `body` in the sentence). A
+  `required` error is listed before the others of its object (`schema.validate`'s order), which the first expectation written here had
+  the other way.
+* **On a socket:** `examples/formed` and `tests/formed_e2e.py`, 12 tests, both copies (one of them a body that is an array: `body: has
+  the wrong type` in the form, `""` in its list and in problem+json); Schemathesis 496 and 550 cases in the last run, none failing. **The served document is the contract:** with `respond_refusal` writing the problem response in spite of the form (a
   mutant), five of its tests fail and Schemathesis fails on both operations. `docs/authority-formed.json` is pinned (the same report as
   `mounted`'s: no file, no foreign symbol); CI runs the suite and the authority check.
-* **Mutants, 40, each caught by a unit test** (run by a script outside the repository, which counts a mutant caught when `cancho test` exits non-zero): the content type not checked,
+* **Mutants, 44, each caught by a unit test** (run by a script outside the repository, which counts a mutant caught when `cancho test` exits non-zero): the content type not checked,
   `application/jsonx` taken, the type compared in its case, a body that does not parse not refused, the 400 without its byte,
   validation ignored, a body's 422 problem+json in spite of a form, an empty optional body judged, its slots left, an operation with no
   body judged, `${status}` not filled, `${errors}` always empty, the errors without commas, the declared item ignored, an operation's own
@@ -1036,7 +1045,9 @@ contract test's job.
   JSON taken, a form without a message taken, an escaped quote read as the end of a string, a refusal without a form not the problem
   response, one with a form documented as the problem response, the status's `const` not the response's, `additionalProperties` not
   written, `required` left empty, a string with a hole documented as a `const`, the item of `${errors}` not described, the form's media
-  type not written, an array's length not pinned, a key written as escaped, a number's `const` not its text. Two survived the first run
+  type not written, an array's length not pinned, a key written as escaped, a number's `const` not its text, an error at the root not
+  named `body`, every error named `body`, the first error named `body` (where its pointer begins read as its length), the root written
+  as `/`. Two survived the first run
   (an unknown `${...}` in an item, and a bare `$` outside a string in a form that also has a message), each for want of a test; the
   tests are in `test_what_a_form_and_an_item_may_be` now and both are caught.
 * **What it costs** was not measured: a refusal in a form scans the records for the form and the item; `check_body` on a good body is
@@ -1231,7 +1242,7 @@ holds an array or an object (a cookie is one scalar here, as a header is).
   and `test_a_cookie_is_documented_in_cookie` (derived by hand: `"in":"cookie"`, `required`, an integer and a text `default`). The 51 tests
   of the other two files pass unchanged. CI runs the new file.
 * **On a socket:** `examples/formed` has `GET /notes/:id` with the cookies `session` (required, 1..64) and `theme` (`light` or `dark`,
-  `light` by default), answering `{"id":..,"theme":..}`. `tests/formed_e2e.py`, 14 tests (three new): three cookie headers that reach the
+  `light` by default), answering `{"id":..,"theme":..}`. `tests/formed_e2e.py`, 15 tests (three new): three cookie headers that reach the
   handler, both copies; five that are refused (absent, twice, `Session`, `theme=blue`, `session=""`), in the form and as problem+json;
   the two parameters documented in `cookie`. Schemathesis 628 and 648 cases in the suite's run, and 3,648 in one run of 500 examples by
   hand, none failing. **Schemathesis sends the cookies:** with them documented `in: header` (a mutant built into `examples/formed`), it
