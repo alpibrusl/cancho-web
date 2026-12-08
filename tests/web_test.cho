@@ -1471,3 +1471,38 @@ fn test_the_document_of_a_mounted_api_names_its_server[&h](heap: &!h Heap) -> [h
     schema.drop(heap, s);
     return 0;
 }
+
+// A text default is not an error form. Both records were tagged 12, so the text default of the parameter at record 8 was taken for the
+// form of operation 8, and a refusal of operation 8 trapped on a template with no `$`.
+fn test_a_text_default_is_not_an_error_form[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, sort) = schema.new_string(heap, s, 1, 8);
+    let (s2, n) = schema.new_int(heap, s1, 0, 9);
+    s = schema.add_choice(heap, s2, sort, "asc");
+    s = schema.add_choice(heap, s, sort, "desc");
+    var api = web.empty(heap);
+    let (a1, first) = web.operation(heap, api, "GET", "/o1", "o1");
+    api = web.query_param(heap, a1, first, "sort", sort, false);
+    borrow s as &dsr in {
+        api = web.default_text(heap, api, dsr, first, "sort", "asc");
+    }
+    let (a2, o2) = web.operation(heap, api, "GET", "/o2", "o2");
+    let (a3, o3) = web.operation(heap, a2, "GET", "/o3", "o3");
+    let (a4, o4) = web.operation(heap, a3, "GET", "/o4", "o4");
+    let (a5, o5) = web.operation(heap, a4, "GET", "/o5", "o5");
+    let (a6, o6) = web.operation(heap, a5, "GET", "/o6", "o6");
+    let (a7, o7) = web.operation(heap, a6, "GET", "/o7", "o7");
+    let (a8, eighth) = web.operation(heap, a7, "GET", "/o8", "o8");
+    api = web.query_param(heap, a8, eighth, "n", n, false);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            test.assert_eq(eighth, 8);
+            test.assert(bytes.equal(web.default_text_of(ar, first, "sort"), "asc"));
+            refused(heap, ar, sr, "GET /o8?n=99 HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/query/n\",\"code\":\"maximum\",\"detail\":\"is above the maximum\"}");
+            is(heap, ar, sr, "GET /o8?n=3 HTTP/1.0\r\n\r\n", 1, "8|3,1");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}

@@ -66,6 +66,7 @@ pub res struct Api {
 //   form:      12, op (-1: the API's default), type_off, type_len, template_off, template_len, 0, 0      (§13)
 //   stream:    13, op, status, text_off, text_len, node (one event's schema, or -1), type_off, type_len  (§13)
 //   mount:     14, text_off, text_len, 0, 0, 0, 0, 0      (the prefix the API is served under, §14; the latest is `index[0]`)
+//   text default: 15, the parameter's record, text_off, text_len, 0, 0, 0, 0      (§12)
 // A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text.
 fn rec_width() -> [] int {
     return 8;
@@ -363,7 +364,7 @@ fn find_param[&a, &n](api: &a Api, op: int, name: &n [byte]) -> [] int {
 
 // A default is kept in the parameter record's `required` field, which is read as `== 1` for "required" everywhere:
 //   0 optional, no default      1 required      >= 2 an integer or flag default, zigzag-coded (2 + zig(v): 0, -1, 1, -2 ... are 0, 1, 2, 3 ...)
-//   <= -2 a text default: the record at index -2 - field has it (`text_default`: 12, the parameter's record, text_off, text_len)
+//   <= -2 a text default: the record at index -2 - field has it (`text_default`: 15, the parameter's record, text_off, text_len)
 // so a default is never required, and nothing had to be widened.
 fn zig(v: int) -> [] int {
     if v >= 0 {
@@ -381,7 +382,7 @@ fn unzig(z: int) -> [] int {
 }
 
 fn tag_text_default() -> [] int {
-    return 12;
+    return 15;
 }
 
 // Set the default of the optional parameter `name` of `op` to the integer or flag `value`, if the parameter can have it.

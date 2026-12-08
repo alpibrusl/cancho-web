@@ -804,6 +804,11 @@ not an operation, so it has the API's default).
 * **Nothing changed without a form:** `examples/users`' served document is the checked-in `openapi.json` byte for byte, and
   `tests/guarded_e2e.py` passes (9 tests). `tests/e2e.py` was not run here (Schemathesis is not installed on this machine; CI runs it).
 * The store is republished (`scripts/publish.sh`).
+* **A text default and a form are different records.** They shared the tag 12, and `form_of` takes the record of tag 12 whose second
+  int is the operation; a text default's second int is its parameter's record index, a multiple of 8. So in an API whose parameter at
+  record 8 has a text default, operation 8 had a "form" with an empty template, and its first refusal trapped (a 422 for a bad
+  parameter: a request could stop the server). A text default is tag 15 now; `test_a_text_default_is_not_an_error_form` is that API (it
+  trapped before the change, and passes after it).
 
 ## 14. An API mounted under a path prefix
 
@@ -875,7 +880,7 @@ template (`/{tenant}/api`); serving the static files (the application's, as said
 * `mount`, `mounted`, `under` and `not_mine` in `src/web.cho`; `dispatch` strips the prefix (`under`) and adds its length where a path
   value is found (`check_param`'s `base`); `openapi` writes `servers`. The prefix is a record (`14`, its text) whose index is the first
   int of `Api.index`, the pair that is not an operation, so reading it is one lookup and `Api` kept its fields.
-* **Unit tests, six new (33 in all; the 27 unchanged and passing):** `test_a_mounted_api_routes_the_rest_of_the_path` (ids and slots under
+* **Unit tests, six new (the 27 before them unchanged and passing):** `test_a_mounted_api_routes_the_rest_of_the_path` (ids and slots under
   `/api`: a text slot at 37..42 where it is 33..38 at the root, a header at 44..47, `%35` decoded, two path parameters of one and two
   digits), `test_a_mounted_api_leaves_other_paths_to_the_application` (`/items`, `/items/5`, `/apix/items`, `/api`, `/api?limit=0`, `/`,
   `/ap/items`, `/API/items`, `/%61pi/items` and a `POST` outside: `not_mine` with `out` empty; `under`), `test_a_mounted_api_answers_its_own_refusals`
