@@ -1044,3 +1044,304 @@ contract test's job.
 * **Not done:** `examples/users`, `users_pg` and `users_threads` still judge their bodies by hand (the same bytes); moving them is a
   change to the benchmarked service and was left out of this slice.
 
+
+## 16. `OPTIONS` answered from the declaration
+
+Status: **built** (designed first; §16.5 says what was built and shown).
+
+### 16.1 What is asked for
+
+A client may ask a resource which methods it has (`OPTIONS /items`), and a browser asks it before a cross-origin request that is not
+"simple" (a CORS preflight). Today **[read, `src/web.cho`]** `dispatch` answers `OPTIONS` to a declared path as any method the path does
+not declare: a 405 with `Allow`, which says the methods but refuses the question. And an application cannot answer it itself, through
+the layer: `operation` takes only `GET`, `POST`, `PUT`, `PATCH` and `DELETE` (`method_code`), so `OPTIONS` cannot be declared.
+
+### 16.2 The design
+
+* **An `OPTIONS` request to a path the API has, under a method it has not declared `OPTIONS` for, is answered by `dispatch`:**
+  `204 No Content` with `Allow: <the methods declared for the path>, OPTIONS`, no body, and `answered()`. The methods are
+  `route.allowed`'s, in the order they were declared, as the 405's are.
+* **The 405's `Allow` lists `OPTIONS` too** (`Allow: GET, OPTIONS`): `Allow` is the set of methods the resource supports (RFC 9110
+  §10.2.1), and the layer now answers `OPTIONS` on every path it routes. This is the one change to an existing answer.
+* **`OPTIONS` can be declared.** `operation(heap, api, "OPTIONS", "/items", "itemsOptions")` registers it as any other method (and
+  `internal` too); the document writes it under the key `options`. `dispatch` then routes an `OPTIONS /items` to that operation like any
+  other: its parameters are judged and the handler answers it. The 204 of the layer is only for a path without one; `Allow` is not
+  given `OPTIONS` twice.
+* **No route is still a 404,** whatever the method: `OPTIONS /nope` is the 404 of §9.10, and `OPTIONS *` (the asterisk form, a question
+  about the server and not a resource) has no route and is a 404 for an API at the root, and `not_mine()` for one that is mounted: the
+  server is the application's.
+* **Under `mount` (§14) it is the same under the prefix:** `OPTIONS /api/items` is the 204 with the methods of `/items`;
+  `OPTIONS /items` and `OPTIONS /api` are `not_mine()`.
+* **`HEAD` is not added to `Allow`**, because the layer does not answer it **[read, `src/web.cho`, `cancho/std/route.cho`,
+  `cancho/packages/http-server/server.cho`: no line handles `HEAD`]**: a `HEAD` to a `GET` route is a 405 today, as any other method
+  that is not declared, and it stays one. `Allow` lists what a request with that method would get an answer to.
+* **Why 204 and not 200.** RFC 9110 §9.3.7 asks a successful answer to `OPTIONS` to send the header fields that describe the
+  resource's options (`Allow` is its example) and defines no content for it; a 200 without content must then carry
+  `Content-Length: 0`, while 204 is the status that says "success, no content" and carries no `Content-Length` (§8.6, §15.3.5).
+  *The RFC is quoted from memory: this session's network did not reach `rfc-editor.org` (the proxy refused it).* The frameworks
+  differ, **[read, from the packages on PyPI]**: Flask 3.1 answers its automatic `OPTIONS` with a 200 and an empty body
+  (`make_default_options_response`, Werkzeug's `default_status` 200) and Django 6.1 with a 200, `Content-Length: 0` and `Allow`
+  (`View.options`); Starlette 1.7 (FastAPI) has none (a method its route does not have is a 405, `routing.py`) unless its CORS
+  middleware is installed, which answers a preflight with a 200 and the body `OK` (`middleware/cors.py`). A preflight is accepted with
+  any 2xx (the Fetch standard's "ok status", from memory), so the status does not stand in an application's way. *Choice:* the 204,
+  because it carries nothing a client could take for content and `http.respond_no_content` is the writer the standard library already
+  has for exactly this answer.
+* **`guard` is not reached.** The 204 is written by `dispatch`, before `guard` (§11.4), so it needs no credentials, as the 405 did not:
+  what it says (the methods of a path) is what the published document says. A CORS preflight carries no credentials either.
+* **CORS stays the application's** (§11.5: a policy per deployment). The layer writes no `Access-Control-*` header, on the 204 or
+  anywhere. An application that serves browsers from another origin declares `OPTIONS` for the paths it opens to them and answers
+  the preflight itself, with the headers of its policy (`examples/mounted` does, for `/items`); its other answers are its own, written
+  with whatever headers it chooses. What it cannot do is add a header to an answer the layer writes (a 404, 405 or 422), so a browser
+  hides those from a script of another origin: §16.4.
+* **The document.** An implicit `OPTIONS` is not an operation and is not written: the document lists what was declared, and the 204 is
+  a property of the layer, as the 404 and 405 are, which are not written either. Schemathesis (4.35.2, the version these tests ran
+  with) treats `HEAD` and `OPTIONS` as methods a framework answers by itself **[read, `schemathesis/specs/openapi/checks.py`,
+  `IMPLICIT_METHODS` and `allow_header_conformance`]**: it sends `OPTIONS` to each documented path in its coverage phase, skips it in
+  the check that wants a 405 for an undocumented method, and checks that the `Allow` of the answer lists every documented method of
+  the path and no undocumented one but `HEAD` and `OPTIONS`. An `OPTIONS` the application declares is an operation and is documented
+  as one (its responses are the application's to declare: `respond_empty(heap, api, op, 204, ...)`).
+
+### 16.3 Held to (fixed before the code)
+
+* **Nothing else changes:** the unit tests of §9 to §15 pass with one kind of expectation changed (the 405's `Allow`, now `GET, OPTIONS`); the
+  served documents of `users` and `users_pg` are the committed ones byte for byte (no `OPTIONS` is declared there); the end-to-end
+  suites pass with their 405 expectations changed the same way, and Schemathesis passes against every served document.
+* **Unit tests** in a test file of their own (`tests/web_test.cho` is near 2,000 lines): the 204 and its `Allow` for a path of one
+  method, of several, of a parameter; no body and no `Content-Length`; `keep` honoured; the 405's `Allow` with `OPTIONS`; `OPTIONS` to no
+  route a 404, to `*` a 404; an `OPTIONS` the application declared routed to it with its parameters judged (and a 422 for a bad one),
+  its path's 405 listing `OPTIONS` once; mounted: the 204 under the prefix, `not_mine()` outside it and for `*`; the document of a
+  declared `OPTIONS` (the key `options`) and of an API without one (no `options` key), derived by hand.
+* **On a socket:** `examples/mounted` declares `OPTIONS /items` and answers it with a CORS policy (`Access-Control-Allow-Origin: *`,
+  `Access-Control-Allow-Methods: GET`); `tests/mounted_e2e.py` checks the layer's 204 on `/health` and `/items/{id}` (under `/api` and at
+  the root), the application's on `/items` with its headers, no `Access-Control-*` header on the layer's answers, and Schemathesis
+  (which now sends `OPTIONS` and checks `Allow`).
+* **Mutants** of the new code, each caught by a unit test and listed in §16.5.
+
+### 16.4 Not in it
+
+`HEAD` (not answered, so not listed); `OPTIONS *` answered by the layer; `Max-Forwards`; a body describing the options; a CORS policy, or a
+hook to add headers to the answers the layer writes (its refusals): an application that needs `Access-Control-Allow-Origin` on a 404 or a
+422 of the layer has no way to add it today, and that hook is the next step if an application asks for it.
+
+### 16.5 As built, and what was shown
+
+* In `src/web.cho`: `method_code` takes `OPTIONS` (5) and `method_key` writes it as `options`; `dispatch`, for a path the API has under
+  other methods, builds `Allow` from `route.allowed` and adds `, OPTIONS` unless `route.find` finds a declared `OPTIONS` for the path, then
+  answers an `OPTIONS` with `http.respond_no_content(204)` and any other method with the 405 as before. Nothing else changed: no new
+  function, no new record.
+* **Unit tests, seven, in `tests/options_test.cho`** (whole answers, head included, derived by hand):
+  `test_options_to_a_declared_path_is_the_layers_204_with_allow` (one method, two, a path parameter, `Connection: close`, a query and a
+  path value that would be refused, not judged; `options` in lower case a 405), `test_the_405_lists_options_and_not_head` (`HEAD` a 405,
+  a declared `OPTIONS` listed once), `test_options_to_no_route_is_the_404` (`/nope`, `*`, `/`, a longer path),
+  `test_an_options_the_application_declared_is_routed_to_it` (its id, its query parameter in the slot, its 422),
+  `test_an_error_form_does_not_shape_the_204` (and the 405 in the form lists `OPTIONS`), `test_options_under_a_mount` (`/api/...` the
+  204 and the routed `OPTIONS`; `/items`, `/api` and `*` `not_mine`) and `test_a_declared_options_is_documented_and_the_layers_is_not`
+  (the document without and with a declared `OPTIONS`; `HEAD` and `options` not declarable). In `tests/web_test.cho` the three 405s
+  expected `Allow: GET` and expect `Allow: GET, OPTIONS`; nothing else in its 40 tests changed. CI runs the new file.
+* **On a socket:** `examples/mounted` declares `OPTIONS /items` (documented with its 204 and its `Access-Control-Allow-Origin` header)
+  and answers it with `Allow`, `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods: GET`. `tests/mounted_e2e.py`, 10 tests
+  (three new): the layer's 204 on `/health`, `/items/3` and `/items/abc` with exactly `Allow` and `Connection` as headers, under `/api` and
+  at the root; the application's on `/items` with its CORS headers, and `options` documented for `/items` alone; `OPTIONS /api/nope` the
+  404, `OPTIONS /items`, `/api` and `*` the application's; `HEAD` a 405 with `Allow: GET, OPTIONS`. Schemathesis 509 cases, none failing.
+  **Schemathesis checks the 204's `Allow`:** with `, PUT` added to it (a mutant, built into `examples/mounted`), it reports `ST205 Allow
+  header mismatch ... Undocumented methods advertised: PUT` for `OPTIONS /health` and `OPTIONS /items/{id}`.
+* **Nothing else changed:** `tests/e2e.py` (35 tests, Schemathesis included), the same with `USERS_PG=1` blocking and with a pool of 2
+  against a throwaway PostgreSQL 16, `tests/guarded_e2e.py` (9) and `tests/formed_e2e.py` (11; Schemathesis 554 and 530 cases) pass, with
+  their 405's `Allow` expectation given `OPTIONS` (`GET, POST, OPTIONS` for `/users`, `PUT, OPTIONS` for `/notes/{id}`); the served
+  documents of `users` and `users_pg` are the committed ones; the six authority reports are unchanged.
+* **Mutants, 10, each caught by a unit test** (a script outside the repository runs `cancho test` on both test files for each): `OPTIONS`
+  not answered, any method of a known path answered with the 204, `OPTIONS` not added to `Allow`, `OPTIONS` added where it was declared
+  (listed twice), `OPTIONS` not declarable, a declared `OPTIONS` documented as `delete`, the 204 keeping a connection `keep` closes, an
+  error form taking the `OPTIONS` answer, the 204 without `Allow`, and `OPTIONS` matched in another case.
+* **What it costs** was not measured: a 405 now makes one more `route.find`, and an `OPTIONS` is answered on the 405's path.
+
+## 17. Cookie parameters
+
+Status: **built** (designed first; §17.5 says what was built and shown).
+
+### 17.1 What is asked for
+
+OpenAPI 3.1 has four places for a parameter, `path`, `query`, `header` and `cookie` (the Parameter Object's `in`). This layer declares
+the first three **[read, `src/web.cho`, `param`: `where` is 0, 1 or 2]**; a value the client keeps in a cookie (`session`, `theme`) is read
+by the application by hand from the `Cookie` header, judged by nothing, and missing from the document.
+
+### 17.2 The design
+
+* **`cookie_param(heap, api, op, name, node, required) -> Api`**, as `header_param`: a parameter whose `where` is 3. Its slot, its
+  default (`default_int`, `default_bool`, `default_text`), `slot`, `present` and the accessors are those of any parameter (§9.3, §12).
+* **Where it is read.** The `Cookie` request header (its name in any case), RFC 6265 §4.2.1: `name=value` pairs separated by `;` and a
+  space. Every `Cookie` field line of the request is read, in order, as one list: HTTP/1.1 clients send one (RFC 6265 §5.4), and a
+  proxy that turns HTTP/2's several into one joins them with `; ` (RFC 9113 §8.2.3), which reads the same. Each piece between two `;`
+  loses its leading and trailing spaces and tabs, and is split at its first `=`: the bytes before it are the name, compared with the
+  declared name exactly (a cookie's name is case-sensitive), and the bytes after it the value. A value in double quotes
+  (`cookie-value = DQUOTE *cookie-octet DQUOTE`, §4.1.1) is the bytes between them. *The RFC texts are from memory: the session's network
+  did not reach `rfc-editor.org`.*
+* **A cookie the API does not declare is ignored.** Cookies are not a closed set as an operation's query keys are (§9.10): a browser
+  sends every cookie of the site's jar, whatever the operation, so `unknown` would refuse requests the client did not compose.
+* **A malformed header is not refused as such.** A piece with no `=`, or an empty name, is no cookie and is skipped; the rest of the
+  header is still read. The value of a declared cookie is judged as sent by its node, as a header's is (§9.10): no percent-decoding (RFC
+  6265 gives a cookie's value no encoding), so a byte the cookie grammar does not allow (a space, a comma, a `\`) is the node's to
+  accept or refuse. *Choice:* the same as the readers looked at **[read, from the packages on PyPI and the one installed]**: Werkzeug
+  3.1 skips a piece it cannot read up to the next `;` (`sansio/http.py`, `parse_cookie`); Django 6.1 and Starlette 1.7 take a piece with
+  no `=` as a cookie with an empty name (`http/cookie.py`, `requests.py`, `cookie_parser`), which no declared name is.
+* **A declared cookie named twice is refused, `duplicate`**, as a query key is (§9.4). RFC 6265 §4.2.2 says a server SHOULD NOT rely on
+  the order of two cookies of one name in the header (they were set with different `Path` or `Domain` attributes), and the readers
+  disagree: Werkzeug keeps both and answers the first for `cookies[name]` (a `MultiDict`, its `parse_cookie` docstring), Django and
+  Starlette keep the last (a `dict` written in order). Choosing one is choosing at random from the client's point of view. *Consequence,
+  stated:* a browser that holds `session` for `/` and for `/api` sends both and is refused until one goes, so an API that declares a
+  cookie should set it under one path. A second copy of an undeclared cookie is not looked at.
+* **Refused as any parameter:** absent and required is `required`; a value its node refuses has the node's code; the pointer is
+  `/cookie/<name>` (escaped as RFC 6901 says, as the others); in the operation's error form if it has one (§15), else in the
+  problem document's `errors`, the same 422.
+* **The document** writes it in the operation's `parameters` with `"in": "cookie"`, `required`, its description and its schema (with
+  `default`), as a header.
+* Records: a parameter record with `where` 3; nothing new.
+
+### 17.3 Held to (fixed before the code)
+
+* **Nothing changes for an operation without a cookie:** the unit tests of §9 to §16 unchanged and passing, the served documents the
+  committed ones, the end-to-end suites passing, the authority reports unchanged.
+* **Unit tests** in `tests/cookie_test.cho`: a required, an integer with a default and a text with a default among other cookies, with
+  their slots (offsets into the request head); spaces and tabs around a piece; a quoted value; the header's name in another case; two
+  `Cookie` lines; a cookie's name in another case not found; `duplicate` within one line and across two; malformed pieces (`;;`, `junk`,
+  `=x`, a lone `;`) skipped; an undeclared cookie ignored, twice too; `%41` judged as three bytes; `required`, `type`, `choice`, `maximum`
+  with `/cookie/...`; the refusal in an error form; and the document, derived by hand, with `"in":"cookie"` and `default`.
+* **On a socket:** `examples/formed` gets `GET /notes/:id` with a required cookie `session` and an optional `theme` (`light` or `dark`,
+  `light` by default); `tests/formed_e2e.py` sends them with both copies (in the form and as problem+json), and Schemathesis generates
+  cookies from both documents.
+* **Mutants** of the new code, each caught by a unit test and listed in §17.5.
+
+### 17.4 Not in it
+
+`Set-Cookie` (a response header, `response_header`); signing, sessions, expiry; Python's octal escapes inside a quoted value (Werkzeug
+undoes them, this layer gives the bytes as sent); a cookie name matched in another case; `style`/`explode` of OpenAPI for a cookie that
+holds an array or an object (a cookie is one scalar here, as a header is).
+
+### 17.5 As built, and what was shown
+
+* In `src/web.cho`: `cookie_param` (a parameter record with `where` 3), `find_cookie` and `is_cookie_header`, which `check_param` calls
+  for a cookie and then judges the value as it judges a header's; `put_error` writes `/cookie/`; in `src/openapi.cho`, `put_param` writes
+  `"in":"cookie"`. Nothing else: defaults, slots, the error form and the 422 are the parameters' own.
+* **Unit tests, four, in `tests/cookie_test.cho`:** `test_a_cookie_is_read_from_the_cookie_header_into_its_slot` (14 requests: the
+  slots and offsets, spaces and tabs, the header's name in another case, a quoted value, a lone quote, `a=b`, two `Cookie` lines,
+  pieces that are no cookie, undeclared cookies twice and names that contain the declared one, `%41` as sent, a cookie beside a header,
+  a cookie not taken as a query key), `test_a_cookie_is_refused_by_rule_at_its_pointer` (`required`, a piece `session` with no `=`, a name
+  in another case or with a space before `=`, `duplicate` in one line and across two, `min_length` of `""`, `max_length`, `type` for `x`
+  and `%35`, `maximum`, `choice`, three at once, a name escaped in its pointer), `test_a_cookie_is_refused_in_the_form_of_its_operation`
+  and `test_a_cookie_is_documented_in_cookie` (derived by hand: `"in":"cookie"`, `required`, an integer and a text `default`). The 51 tests
+  of the other two files pass unchanged. CI runs the new file.
+* **On a socket:** `examples/formed` has `GET /notes/:id` with the cookies `session` (required, 1..64) and `theme` (`light` or `dark`,
+  `light` by default), answering `{"id":..,"theme":..}`. `tests/formed_e2e.py`, 14 tests (three new): three cookie headers that reach the
+  handler, both copies; five that are refused (absent, twice, `Session`, `theme=blue`, `session=""`), in the form and as problem+json;
+  the two parameters documented in `cookie`. Schemathesis 628 and 648 cases in the suite's run, and 3,648 in one run of 500 examples by
+  hand, none failing. **Schemathesis sends the cookies:** with them documented `in: header` (a mutant built into `examples/formed`), it
+  reports `ST202 Schema-valid request rejected`.
+* **Nothing else changed:** `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `pgen`'s output, `tests/guarded_e2e.py`
+  (9), `tests/mounted_e2e.py` (10; 515 cases) pass; the six authority reports are unchanged. The one expectation that moved is the 405 of
+  `PUT`-only `/notes/{id}` in `tests/formed_e2e.py`, whose path now has `GET` too (`Allow: PUT, GET, OPTIONS`).
+* **Mutants, 18, each caught by a unit test:** a cookie declared as a header, the `Cookie` header's name compared in its case, only the
+  first `Cookie` line read, the duplicate not refused, the last of two taken, leading blanks kept, trailing blanks kept, a tab not a blank,
+  quotes kept, a lone quote stripped, a split at the last `=`, a piece without `=` taken as a name, a name compared as a prefix, the piece
+  after a `;` skipped, a cookie's value percent-decoded, its pointer under `/header/`, a cookie documented in `header`, the duplicate not
+  passed on to the judging. One survived the first run (a piece without `=` taken as a name: its value would have been a slice that ends
+  before it starts), for want of a test of a bare `session`; it has two now and is caught.
+* **What it costs** was not measured: an operation without a cookie is unchanged; one with `k` cookies reads the `Cookie` lines `k`
+  times, each a pass over their bytes.
+
+## 18. Header lines on every answer the layer writes
+
+Status: **built** (designed first; §18.5 says what was built and shown).
+
+### 18.1 What is asked for
+
+An application that sends the same header lines on every answer (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`) writes them on its own answers with `server.reply_with`'s `extra`. The answers the layer writes itself
+cannot carry them **[read, `src/web.cho`, `src/refusals.cho`]**: `dispatch`'s 404, 405, 204 (§16) and 422, `guard`'s 401 and 403, and
+`check_body`'s 400, 415 and 422 are written with only the layer's own lines (`Allow`, `WWW-Authenticate`), into `out`, and returned as
+bytes; the application could only take the head apart after the fact to add a line.
+
+### 18.2 The design
+
+* **`always_headers(heap, api, lines) -> Api`** declares, once, at start-up, header lines written on every answer the layer writes:
+  `lines` is `Name: value` lines separated by CRLF, the last one's CRLF optional (`"X-Content-Type-Options: nosniff\r\nCache-Control:
+  no-store"`), as `http.respond_head_with`'s `extra` takes them. A later call replaces an earlier one; `""` declares none again (as
+  `mount` does, §14). **`always_headers_of(api)`** reads back what took (empty for none), so that the application can put the same lines
+  on its own answers (`server.reply_with(heap, out, 200, body, keep, web.always_headers_of(api))`) from one declaration.
+* **Where they are written:** on every answer the layer writes itself, after its own lines: `dispatch`'s 404, 405, 204 and 422,
+  `guard`'s 401 and 403, `check_body`'s 400, 415 and 422, in an error form (§15) or as problem+json alike. **Not** on the answers the
+  application writes (its handler's, its own 404 for `not_mine()`), nor by the writers the application calls with no `Api` in hand
+  (`unauthorized`, `forbidden`, `stream_head`): those take no `Api`, so they cannot read the declaration, and giving them one would
+  change their signature for every caller. *Choice:* the application's answers are the application's, written with the `extra` it
+  chooses; `always_headers_of` is how they get the same lines without a second copy of them. (A layer that wrote into the application's
+  answers would be a callback around them, which §2 rules out.)
+* **What is refused, at declaration, with a rule tag.** `always_headers_take(lines)` answers 0, or the code of what is wrong, and
+  `always_headers_rule(code)` the tag of that code; `always_headers` traps on a code that is not 0, at start-up, as `error_form` does on a
+  template it does not take (§15: the program's mistake, found when the API is declared, and asked first by an application that reads its
+  lines from its configuration):
+  * **`web.headers.syntax` (1):** not lines `http.valid_extra` takes (a line with no `:`, a name that is not a token, a bare CR or LF, a
+    blank line, a NUL);
+  * **`web.headers.reserved` (2):** a name the layer writes itself, in any case: `Content-Type`, `Content-Length`, `Connection` and
+    `Transfer-Encoding` (the head writers' own: two `Content-Length`s are a malformed response, RFC 9112 §6.3), `Allow` (the 405's and the
+    204's) and `WWW-Authenticate` (the 401's and 403's). Each is a fact of the answer it is on, which a line declared for every answer
+    would contradict;
+  * **`web.headers.duplicate` (3):** one name twice, in any case. HTTP allows a field line to be repeated where its value is a list,
+    and that is the same as one line with the values joined by commas (RFC 9110 §5.3); the exception, `Set-Cookie`, has no place on a
+    refusal. *Choice:* one line per name, so that a name given twice is read as the mistake it most likely is. *The RFCs are cited from
+    memory, as in §16 and §17: the session's network did not reach `rfc-editor.org`.*
+* **The document does not describe them.** OpenAPI describes headers per response (`headers` of a Response Object); a line on every
+  answer would be written into every response the document declares, the layer's refusals and the shared problem response included, for
+  no reader that needs it (Schemathesis does not check a header the document does not declare). *Choice:* not written.
+* **Records:** `17, text_off, text_len, 0, 0, 0, 0, 0`; the latest is the declaration (an empty text is none). The writers of the
+  layer's answers read it with one scan of the records, as `form_of` does, only when they write an answer.
+
+### 18.3 Held to (fixed before the code)
+
+* **Nothing changes without a declaration:** every unit test of §9 to §17 unchanged and passing, the end-to-end suites passing, the
+  served documents and authority reports unchanged.
+* **Unit tests** in `tests/always_test.cho`: each answer of the layer, whole, with the lines after its own (`dispatch`'s 404, 405 plain
+  and in a form, 204, 422 plain and in a form; `guard`'s 401 both ways and 403; `check_body`'s 415, 400 and 422 plain and in a form);
+  a route found leaves `out` empty; `unauthorized` and `forbidden` unchanged; a later declaration replaces, `""` clears, and
+  `always_headers_of` reads back; what `always_headers_take` takes and refuses, with each code and its tag.
+* **On a socket:** `examples/guarded` declares the three lines above and puts them on its own answers with `always_headers_of`;
+  `tests/guarded_e2e.py` checks that every answer it sees (200, 202, 401, 403, 404, 405, 204) carries each of them once.
+* **Mutants** of the new code, each caught by a unit test and listed in §18.5.
+
+### 18.4 Not in it
+
+Lines per operation (one set for the API); lines that depend on the request (a request id, an `Access-Control-Allow-Origin` that
+echoes the `Origin`); the writers without an `Api` (above); describing the lines in the document; the 413 and the other answers
+`http.server` writes before the application sees a request.
+
+### 18.5 As built, and what was shown
+
+* In `src/refusals.cho` (542 lines): `always_headers`, `always_headers_of`, `always_headers_take`, `always_headers_rule` and `with_always`,
+  which joins the layer's own lines and the API's; `answer_refusal` (the 404, 401, 403, 400, 415 and the 405 in a form), `answer_listed`
+  (a 422 in a form) and `check_body`'s plain 422 write through it. In `src/web.cho` (1,879 lines): `dispatch`'s 204 and plain 405, and
+  `answer_parameters` (the plain 422 of a parameter), which takes the lines as an `extra` now. Every `extra` the layer passes is empty or
+  ends in CRLF, so the two are joined as they are; the 405 in a form passes its `Allow` alone to `answer_refusal`, which adds the API's
+  lines once. `scripts/publish.sh` republished the store.
+* **Unit tests, four, in `tests/always_test.cho`:** `test_every_answer_of_the_layer_carries_the_lines_after_its_own` (the 404, the 405,
+  the 422 of a parameter, the 204, the 401 both ways, the 403, the 415, the 400 and the 422 of a body, each whole; a route found, plain and
+  with a body, leaves `out` empty; `unauthorized` unchanged), `test_every_refusal_in_a_form_carries_the_lines` (the 405, both 422s and
+  the 401 in a form), `test_a_later_declaration_replaces_and_an_empty_one_clears` (lines that end in CRLF too) and
+  `test_what_always_headers_takes_and_refuses_by_rule` (7 taken, among them names that contain a reserved one; 7 refused by syntax, 7 as
+  reserved in any case, 3 duplicates in any case and in any position; each tag). The 51 tests of the other three files pass unchanged; CI
+  runs the new file.
+* **On a socket:** `examples/guarded` declares `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Referrer-Policy:
+  no-referrer` and passes `always_headers_of` to its own `server.reply_with`. `tests/guarded_e2e.py` (10 tests, one new) checks every
+  answer it receives for each line exactly once, and one answer of each status: 200, 202, 401, 403, 404, 405 and 204. With the lines
+  dropped from `with_always` (a mutant), the suite fails on the 401, 403 and 404. The served document and `docs/authority-guarded.json`
+  are unchanged.
+* **Nothing else changed:** `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `pgen`'s output, `tests/mounted_e2e.py`
+  (10; Schemathesis 540 cases) and `tests/formed_e2e.py` (14; 620 and 625) pass, and the six authority reports are unchanged.
+* **Mutants, 26, each caught by a unit test:** the lines left off a refusal, a refusal in a form, a 422 in a form, a body's plain 422, the
+  204, the plain 405 and a parameter's plain 422; the lines twice on the 405 in a form; the lines written before the layer's own; the
+  layer's own lines dropped; the first declaration read instead of the latest; reserved names not refused, and each of the six names
+  alone; duplicates not refused; names compared in their case; a prefix taken as the same name; only the first line compared for
+  duplicates; only the first line checked; syntax not checked; two tags swapped. **A 27th, a refused declaration taken (no trap), is not
+  caught by a unit test:** a trap ends `cancho test`, so the trap is shown by hand. A copy of `examples/guarded` that declares `Allow:
+  GET` exits with status 132 (SIGILL) at start-up, and with the mutant it starts and listens. The decision itself
+  (`always_headers_take`) is unit-tested. The first build added a CRLF between the layer's lines and the API's when the layer's lacked
+  one; the mutant that left it out survived, because no `extra` the layer passes lacks one, and the branch was removed.
+* **What it costs** was not measured: an answer the layer writes scans the records once more for the lines and copies them; a request
+  that goes through is unchanged.

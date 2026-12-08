@@ -10,6 +10,8 @@ section 15): with the form, a body that is not JSON (400), a body with several e
 a body refusal of one operation in one shape; without it, the same requests are `application/problem+json`, byte for byte what
 `examples/users` answers; every answer conforms to the document its copy serves, which describes the form's shape for each refusal it
 declares (and the problem response without one); both documents are valid OpenAPI 3.1, and Schemathesis passes against each.
+`GET /notes/{id}` reads two cookies (section 17): `session`, required, and `theme`, `light` by default; a missing, repeated or bad one is
+the operation's 422 at `/cookie/<name>`, in the form or as problem+json; other cookies and pieces that are no cookie are ignored.
 """
 import copy
 import http.client
@@ -67,11 +69,13 @@ def tearDownModule():
         p.kill()
 
 
-def call(port, method, path, body=None, content_type=None):
+def call(port, method, path, body=None, content_type=None, cookie=None):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers = {}
     if content_type is not None:
         headers["Content-Type"] = content_type
+    if cookie is not None:
+        headers["Cookie"] = cookie
     c.request(method, path, body=body, headers=headers)
     r = c.getresponse()
     got = r.read()
@@ -94,8 +98,8 @@ def conforms(port, method, path, status, r, body):
     jsonschema.validate(json.loads(body), schema)
 
 
-def asked(port, method, path, body=None, content_type=None):
-    status, r, got = call(port, method, path, body, content_type)
+def asked(port, method, path, body=None, content_type=None, cookie=None):
+    status, r, got = call(port, method, path, body, content_type, cookie)
     conforms(port, method, path, status, r, got)
     return status, r, got
 
@@ -136,7 +140,7 @@ class InTheDeclaredShape(unittest.TestCase):
         self.assertEqual((status, r.getheader("Content-Type")), (404, JSON))
         self.assertEqual(json.loads(body), {"error": {"status": 404, "message": "no such route", "details": []}})
         status, r, body = call(FORMED, "DELETE", "/notes/5")
-        self.assertEqual((status, r.getheader("Allow")), (405, "PUT"))
+        self.assertEqual((status, r.getheader("Allow")), (405, "PUT, GET, OPTIONS"))
         self.assertEqual(json.loads(body), {"error": {"status": 405, "message": "method not allowed", "details": []}})
 
     def test_a_good_body_reaches_the_handler(self):
@@ -146,6 +150,34 @@ class InTheDeclaredShape(unittest.TestCase):
         self.assertEqual((note["text"], note["tags"]), ("hé", ["a"]))
         status, r, body = asked(FORMED, "PUT", "/notes/7", b'{"text":"x"}', JSON)
         self.assertEqual((status, json.loads(body)), (200, {"id": 7, "text": "x"}))
+
+
+class Cookies(unittest.TestCase):
+    def test_a_cookie_reaches_the_handler_judged(self):
+        for port in (FORMED, PLAIN):
+            for cookie, theme in [("session=abc", "light"), ("theme=dark; session=abc; other=1; other=2", "dark"),
+                                  (";; junk; =x; session=\"abc\"; theme=light", "light")]:
+                status, r, body = asked(port, "GET", "/notes/5", cookie=cookie)
+                self.assertEqual((status, json.loads(body)), (200, {"id": 5, "theme": theme}), cookie)
+
+    def test_a_missing_repeated_or_bad_cookie_is_the_operations_422(self):
+        for cookie, pointer, issue, code in [(None, "/cookie/session", "is required", "required"),
+                                             ("session=a; session=b", "/cookie/session", "is given more than once", "duplicate"),
+                                             ("Session=a", "/cookie/session", "is required", "required"),
+                                             ("session=a; theme=blue", "/cookie/theme", "is not one of the allowed values", "choice"),
+                                             ('session=""', "/cookie/session", "is too short", "min_length")]:
+            status, r, body = asked(FORMED, "GET", "/notes/5", cookie=cookie)
+            self.assertEqual((status, json.loads(body)), (422, {"error": {"status": 422, "message": "%s: %s" % (pointer, issue),
+                                                                          "details": [{"field": pointer, "issue": issue}]}}), cookie)
+            status, r, body = asked(PLAIN, "GET", "/notes/5", cookie=cookie)
+            self.assertEqual((status, r.getheader("Content-Type")), (422, "application/problem+json"), cookie)
+            self.assertEqual(json.loads(body)["errors"], [{"pointer": pointer, "code": code, "detail": issue}], cookie)
+
+    def test_the_cookies_are_documented_in_cookie(self):
+        for port in (FORMED, PLAIN):
+            parameters = DOCS[port]["paths"]["/notes/{id}"]["get"]["parameters"]
+            self.assertEqual([(p["name"], p["in"], p["required"]) for p in parameters], [("session", "cookie", True), ("theme", "cookie", False)])
+            self.assertEqual(parameters[1]["schema"], {"type": "string", "enum": ["light", "dark"], "default": "light"})
 
 
 PROBLEM = "application/problem+json"
@@ -175,8 +207,9 @@ class WithoutAForm(unittest.TestCase):
 class TheDocument(unittest.TestCase):
     def test_each_refusal_is_described_in_the_form_or_as_the_problem_response(self):
         formed, plain = copy.deepcopy(DOCS[FORMED]), DOCS[PLAIN]
-        for path, method in [("/notes", "post"), ("/notes/{id}", "put")]:
-            for status in ["400", "415", "422"]:
+        for path, method, statuses in [("/notes", "post", ["400", "415", "422"]), ("/notes/{id}", "put", ["400", "415", "422"]),
+                                       ("/notes/{id}", "get", ["422"])]:
+            for status in statuses:
                 self.assertEqual(plain["paths"][path][method]["responses"][status], {"$ref": "#/components/responses/Problem"})
                 declared = formed["paths"][path][method]["responses"][status]
                 (media, content), = declared["content"].items()

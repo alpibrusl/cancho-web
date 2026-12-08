@@ -12,6 +12,9 @@ edition 5;
 //     POST /events          the `ingest` scheme or the `admin` scheme (either will do)
 //     GET  /openapi.json    open; the document says the same
 //
+// Every answer carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and `Referrer-Policy: no-referrer`: declared once with
+// `web.always_headers` (section 18), written by the layer on its own refusals and by `handle` on the example's answers.
+//
 // The tokens are on the command line so that the example is one file; a command line is visible to
 // other users of the machine (`ps`), so a service that matters reads them some other way. Each request
 // is logged to stderr as `METHOD path status milliseconds` -- the query string is left out.
@@ -51,6 +54,11 @@ fn number_of[&t](text: &t [byte]) -> [] int {
     return n;
 }
 
+// The lines on every answer, the layer's and the example's.
+fn always() -> [] &static [byte] {
+    return "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer";
+}
+
 fn setup[&h](heap: &!h Heap, fillers: int) -> [heap] (schema.Schema, web.Api, buffer.Buffer) {
     var s = schema.empty(heap);
     let (s1, alive) = schema.new_bool(heap, s);
@@ -62,7 +70,7 @@ fn setup[&h](heap: &!h Heap, fillers: int) -> [heap] (schema.Schema, web.Api, bu
     let (s5, accepted) = schema.new_object(heap, s, true);
     s = schema.add_field(heap, s5, accepted, "accepted", alive, true);
 
-    var api = web.empty(heap);
+    var api = web.always_headers(heap, web.empty(heap), always());
     api = web.bearer_scheme(heap, api, "admin", "may read the report and send events");
     api = web.bearer_scheme(heap, api, "ingest", "may send events");
 
@@ -130,19 +138,20 @@ fn handle[&h, &r, &sc, &k, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.A
     if !allowed {
         return gated;
     }
+    let lines = web.always_headers_of(api);
     if id == 1 {
-        return server.reply(heap, gated, 200, "{\"ok\":true}", keep);
+        return server.reply_with(heap, gated, 200, "{\"ok\":true}", keep, lines);
     }
     if id == 2 {
-        return server.reply(heap, gated, 200, "{\"report\":\"all quiet\"}", keep);
+        return server.reply_with(heap, gated, 200, "{\"report\":\"all quiet\"}", keep, lines);
     }
     if id == 3 {
-        return server.reply(heap, gated, 202, "{\"accepted\":true}", keep);
+        return server.reply_with(heap, gated, 202, "{\"accepted\":true}", keep, lines);
     }
     if id == 4 {
-        return server.reply(heap, gated, 200, doc, keep);
+        return server.reply_with(heap, gated, 200, doc, keep, lines);
     }
-    return server.reply(heap, gated, 404, "{\"title\":\"Not Found\"}", keep);
+    return server.reply_with(heap, gated, 404, "{\"title\":\"Not Found\"}", keep, lines);
 }
 
 fn run[&h, &k, &l, &i, &a, &b](heap: &!h Heap, clock: &k Clock, listener: &!l Listener, con: &!i Io, port: int, fillers: int, admin: &a [byte], ingest: &b [byte]) -> [heap, conn_accept, conn_read, conn_write, poll, clock, err_write] int {

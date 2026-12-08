@@ -556,7 +556,7 @@ fn test_dispatch_answers_no_route_and_a_wrong_method_itself[&h](heap: &!h Heap) 
             borrow answer as &ab in {
                 let text = buffer.bytes(ab);
                 test.assert_eq(index_of(text, "HTTP/1.1 405 Method Not Allowed\r\n"), 0);
-                test.assert(index_of(text, "\r\nAllow: GET\r\n") > 0);
+                test.assert(index_of(text, "\r\nAllow: GET, OPTIONS\r\n") > 0);
                 test.assert(index_of(text, "\r\nContent-Type: application/json\r\n") > 0);
                 test.assert(index_of(text, "\r\nConnection: close\r\n") > 0);
             }
@@ -1139,7 +1139,7 @@ fn test_an_error_form_shapes_the_refusals_of_dispatch[&h](heap: &!h Heap) -> [he
             answers(heap, ar, sr, "POST /items HTTP/1.0\r\n\r\n", "405|application/json|{\"error\":{\"message\":\"method not allowed\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}");
             let wrong = whole(heap, ar, sr, "DELETE /items/5 HTTP/1.0\r\n\r\n");
             borrow wrong as &wb in {
-                test.assert(index_of(buffer.bytes(wb), "\r\nAllow: GET\r\n") > 0);
+                test.assert(index_of(buffer.bytes(wb), "\r\nAllow: GET, OPTIONS\r\n") > 0);
             }
             buffer.drop(heap, wrong);
             // An operation with its own form: the errors as one sentence, in it.
@@ -1381,7 +1381,7 @@ fn test_a_mounted_api_answers_its_own_refusals[&h](heap: &!h Heap) -> [heap] int
             let answer = whole(heap, ar, sr, "DELETE /api/items/5 HTTP/1.0\r\n\r\n");
             borrow answer as &ab in {
                 test.assert_eq(index_of(buffer.bytes(ab), "HTTP/1.1 405 Method Not Allowed\r\n"), 0);
-                test.assert(index_of(buffer.bytes(ab), "\r\nAllow: GET\r\n") > 0);
+                test.assert(index_of(buffer.bytes(ab), "\r\nAllow: GET, OPTIONS\r\n") > 0);
             }
             buffer.drop(heap, answer);
             refused(heap, ar, sr, "GET /api/items?limit=0 HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/query/limit\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}");

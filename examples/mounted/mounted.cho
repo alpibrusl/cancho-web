@@ -9,10 +9,12 @@ edition 5;
 //     GET  <prefix>/health          {"ok":true}
 //     GET  <prefix>/items?limit=    the first `limit` items of a fixed catalogue of three (`limit` 1..100, 10 if absent)
 //     GET  <prefix>/items/:id       one of them (`id` 1..99), or a 404
+//     OPTIONS <prefix>/items        declared here, to answer a CORS preflight: 204, `Allow` and the policy's `Access-Control-*` headers
 //     GET  <prefix>/openapi.json    the document; its `servers` is the prefix
 //
 // Every other path is not the API's (`web.dispatch` answers `web.not_mine()`), and this program answers it as a static site would: `GET /`
-// is a page, anything else a plain-text 404. It refuses to start (exit status 2) with a prefix `web.mount` does not take.
+// is a page, anything else a plain-text 404. An `OPTIONS` to `<prefix>/health` or `<prefix>/items/:id` is answered by the layer (a 204 with
+// `Allow` and no `Access-Control-*` header, `docs/design.md` section 16); `/items` declares its own, so it is routed here. It refuses to start (exit status 2) with a prefix `web.mount` does not take.
 //
 // Authority (`cancho authority`): `net_in`, `conn_*`, `poll`, `clock`, `heap`, `args`, `err_write`; no `ffi`, no file.
 
@@ -92,8 +94,13 @@ fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, we
     api = web.respond_problem(heap, api, op_get, 404);
     api = web.respond_problem(heap, api, op_get, 422);
 
-    let (a4, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
-    api = web.mount(heap, a4, prefix);
+    // Declared, so that the preflight is the application's: the layer adds no CORS header of its own.
+    let (a4, op_options) = web.operation(heap, api, "OPTIONS", "/items", "itemsOptions");
+    api = web.respond_empty(heap, a4, op_options, 204, "the methods of /items, and who may call them from another origin");
+    api = web.response_header(heap, api, op_options, "Access-Control-Allow-Origin");
+
+    let (a5, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
+    api = web.mount(heap, a5, prefix);
 
     api = web.component(heap, api, "Item", item);
     api = web.component(heap, api, "Page", page);
@@ -183,6 +190,9 @@ fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, 
             return server.reply_as(heap, routed, 404, "application/problem+json", "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such item\"}", keep, "");
         }
         return answer_json(heap, routed, put_item(heap, json.writer(heap, 64), item), keep);
+    }
+    if id == 4 {
+        return server.reply_empty(heap, routed, 204, keep, "Allow: GET, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n");
     }
     return server.reply(heap, routed, 200, doc, keep);
 }

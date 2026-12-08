@@ -1,0 +1,227 @@
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.test;
+import schema;
+import web;
+
+// Cookie parameters (`docs/design.md` section 17): read from the `Cookie` header, judged as sent by their nodes, refused with the same
+// 422 as any parameter at `/cookie/<name>`, and documented as `"in": "cookie"`. The slots and offsets are derived by hand from the
+// requests written here, not from the output.
+
+fn put_int[&h](heap: &!h Heap, b: buffer.Buffer, n: int) -> [heap] buffer.Buffer {
+    if n < 0 {
+        return buffer.push_nat(heap, buffer.push(heap, b, byte_of(45)), 0 - n);
+    }
+    return buffer.push_nat(heap, b, n);
+}
+
+fn index_of[&a, &b](hay: &a [byte], needle: &b [byte]) -> [] int {
+    var i = 0;
+    while i + len(needle) <= len(hay) {
+        if bytes.equal(hay[i..i + len(needle)], needle) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// What `web.dispatch` does with `raw`: `status|content type|body` of an answer it wrote, or `#` and the route id followed by `|a,b` for
+// each of the first `nargs` slots.
+fn dispatched[&h, &a, &s, &r](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], nargs: int) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    let params = box_slice(heap, 2 * web.most_params(api) + 2, 0);
+    let args = box_slice(heap, web.most_args(api), 0);
+    let scratch = box_slice(heap, 64, byte_of(0));
+    var result = buffer.empty(heap, 64);
+    borrow mut table as &!tw in {
+        test.assert(http.parse(raw, contents(tw)) >= 0);
+        borrow mut params as &!pw in {
+            borrow mut args as &!aw in {
+                borrow mut scratch as &!cw in {
+                    let (answer, id) = web.dispatch(heap, api, sc, raw, contents(tw), contents(pw), contents(aw), contents(cw), buffer.empty(heap, 64), true);
+                    if id == web.answered() {
+                        borrow answer as &ab in {
+                            let text = buffer.bytes(ab);
+                            let blank = index_of(text, "\r\n\r\n");
+                            let ct = index_of(text, "Content-Type: ");
+                            test.assert(blank > 0 && ct > 0);
+                            var ce = ct;
+                            while int_of(text[ce]) != 13 {
+                                ce = ce + 1;
+                            }
+                            result = buffer.append(heap, result, text[9..12]);
+                            result = buffer.push(heap, result, byte_of(124));
+                            result = buffer.append(heap, result, text[ct + 14..ce]);
+                            result = buffer.push(heap, result, byte_of(124));
+                            result = buffer.append(heap, result, text[blank + 4..len(text)]);
+                        }
+                    } else {
+                        result = put_int(heap, buffer.append(heap, result, "#"), id);
+                        let seen = contents(aw);
+                        var k = 0;
+                        while k < nargs {
+                            result = buffer.push(heap, result, byte_of(124));
+                            result = put_int(heap, result, seen[2 * k]);
+                            result = buffer.push(heap, result, byte_of(44));
+                            result = put_int(heap, result, seen[2 * k + 1]);
+                            k = k + 1;
+                        }
+                    }
+                    buffer.drop(heap, answer);
+                }
+            }
+        }
+    }
+    unbox_slice(heap, scratch);
+    unbox_slice(heap, args);
+    unbox_slice(heap, params);
+    unbox_slice(heap, table);
+    return result;
+}
+
+fn is[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], nargs: int, want: &w [byte]) -> [heap] int {
+    let got = dispatched(heap, api, sc, raw, nargs);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), want));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+// `raw` is the problem 422 listing `errors`, `count` in all.
+fn refused[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], count: int, errors: &w [byte]) -> [heap] int {
+    var want = buffer.append(heap, buffer.empty(heap, 160), "422|application/problem+json|{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":");
+    want = buffer.push_nat(heap, want, count);
+    want = buffer.append(heap, want, ",\"errors\":[");
+    want = buffer.append(heap, want, errors);
+    want = buffer.append(heap, want, "]}");
+    borrow want as &wb in {
+        is(heap, api, sc, raw, 0, buffer.bytes(wb));
+    }
+    buffer.drop(heap, want);
+    return 0;
+}
+
+// /a     cookie session 1..8 chars (required), cookie n 1..9 (default 3), cookie theme light|dark (default "light"), header X-Trace 1..8
+// /b     cookie `a/b~c` 1..9 (optional), and a query parameter q 1..9, so that the query is closed and a cookie is still not a query key
+fn cookie_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    var s = schema.empty(heap);
+    let (s1, session) = schema.new_string(heap, s, 1, 8);
+    let (s2, n) = schema.new_int(heap, s1, 1, 9);
+    let (s3, theme) = schema.new_string(heap, s2, 0, schema.int_max());
+    s = schema.add_choice(heap, s3, theme, "light");
+    s = schema.add_choice(heap, s, theme, "dark");
+    var api = web.empty(heap);
+    let (a1, a) = web.operation(heap, api, "GET", "/a", "getA");
+    api = web.cookie_param(heap, a1, a, "session", session, true);
+    api = web.cookie_param(heap, api, a, "n", n, false);
+    api = web.cookie_param(heap, api, a, "theme", theme, false);
+    api = web.header_param(heap, api, a, "X-Trace", session, false);
+    borrow s as &sr in {
+        api = web.default_int(heap, api, sr, a, "n", 3);
+        api = web.default_text(heap, api, sr, a, "theme", "light");
+    }
+    let (a2, b) = web.operation(heap, api, "GET", "/b", "getB");
+    api = web.cookie_param(heap, a2, b, "a/b~c", n, false);
+    api = web.query_param(heap, api, b, "q", n, false);
+    return (api, s);
+}
+
+fn test_a_cookie_is_read_from_the_cookie_header_into_its_slot[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = cookie_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            // The slots: session's text offsets, n's value (the default 3, not sent), theme's offsets (a text default is not in the slot).
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc\r\n\r\n", 4, "#1|33,36|3,0|-1,-1|-1,-1");
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: theme=dark; session=abc; n=7\r\n\r\n", 3, "#1|45,48|7,1|31,35");
+            // Spaces and tabs around a piece are not part of it; the header's name is in any case.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie:  \t session=abc \t;theme=dark\r\n\r\n", 3, "#1|36,39|3,0|48,52");
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\ncOOKIE: session=abc\r\n\r\n", 1, "#1|33,36");
+            // A value in double quotes is what is between them; a lone quote is a value of one byte; the first `=` splits.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=\"abc\"\r\n\r\n", 1, "#1|34,37");
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=\"\r\n\r\n", 1, "#1|33,34");
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=a=b\r\n\r\n", 1, "#1|33,36");
+            // Every `Cookie` line is read, in order.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: theme=light\r\nX-Other: 1\r\nCookie: session=abc\r\n\r\n", 3, "#1|66,69|3,0|31,36");
+            // Pieces that are no cookie are skipped, and the rest is read; undeclared cookies are ignored, twice too, and so are names
+            // that only contain the declared one.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: ;; junk; =x; ;session=abc;\r\n\r\n", 1, "#1|47,50");
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: other=1; other=2; sessionx=1; xsession=2; session=abc\r\n\r\n", 1, "#1|75,78");
+            // Judged as sent: `%41` is three bytes, not `A`.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=%41\r\n\r\n", 1, "#1|33,36");
+            // A cookie and a header of the same operation, each where it is.
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc\r\nX-Trace: t\r\n\r\n", 4, "#1|33,36|3,0|-1,-1|47,48");
+            // A cookie is not a query key: a closed query does not see it, and an operation without the cookie is not refused for it.
+            is(heap, ar, sr, "GET /b?q=1 HTTP/1.0\r\nCookie: a/b~c=4; q=7\r\n\r\n", 2, "#2|4,1|1,1");
+            is(heap, ar, sr, "GET /b HTTP/1.0\r\n\r\n", 2, "#2|0,0|0,0");
+            test.assert_eq(web.slot(ar, 1, "theme"), 2);
+            test.assert(web.has_default(ar, 1, "n"));
+            test.assert(bytes.equal(web.default_text_of(ar, 1, "theme"), "light"));
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn test_a_cookie_is_refused_by_rule_at_its_pointer[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = cookie_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"required\",\"detail\":\"is required\"}");
+            // A piece with no `=` is no cookie, even when it is the declared name.
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"required\",\"detail\":\"is required\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: theme=dark; session\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"required\",\"detail\":\"is required\"}");
+            // A name is compared exactly.
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: Session=abc; session =abc\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"required\",\"detail\":\"is required\"}");
+            // Named twice: in one line, or in two.
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; session=abd\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"duplicate\",\"detail\":\"is given more than once\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc\r\nCookie: theme=dark; session=abc\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"duplicate\",\"detail\":\"is given more than once\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=\"\"\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"min_length\",\"detail\":\"is too short\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abcdefghi\r\n\r\n", 1, "{\"pointer\":\"/cookie/session\",\"code\":\"max_length\",\"detail\":\"is too long\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; n=x\r\n\r\n", 1, "{\"pointer\":\"/cookie/n\",\"code\":\"type\",\"detail\":\"has the wrong type\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; n=%35\r\n\r\n", 1, "{\"pointer\":\"/cookie/n\",\"code\":\"type\",\"detail\":\"has the wrong type\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; n=10\r\n\r\n", 1, "{\"pointer\":\"/cookie/n\",\"code\":\"maximum\",\"detail\":\"is above the maximum\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; theme=blue\r\n\r\n", 1, "{\"pointer\":\"/cookie/theme\",\"code\":\"choice\",\"detail\":\"is not one of the allowed values\"}");
+            refused(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: n=0; theme=\r\n\r\n", 3, "{\"pointer\":\"/cookie/session\",\"code\":\"required\",\"detail\":\"is required\"},{\"pointer\":\"/cookie/n\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"},{\"pointer\":\"/cookie/theme\",\"code\":\"choice\",\"detail\":\"is not one of the allowed values\"}");
+            // A name is escaped in its pointer as RFC 6901 says.
+            refused(heap, ar, sr, "GET /b HTTP/1.0\r\nCookie: a/b~c=0\r\n\r\n", 1, "{\"pointer\":\"/cookie/a~1b~0c\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// In an API with an error form, a cookie's refusal is in it, as any parameter's.
+fn test_a_cookie_is_refused_in_the_form_of_its_operation[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = cookie_api(heap);
+    var api = web.error_form(heap, a, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\",\"details\":${errors}}}");
+    api = web.error_item(heap, api, 0 - 1, "{\"field\":\"${pointer}\",\"code\":\"${code}\"}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "GET /a HTTP/1.0\r\nCookie: session=abc; session=x; n=0\r\n\r\n", 0, "422|application/json|{\"error\":{\"status\":422,\"message\":\"/cookie/session: is given more than once; /cookie/n: is below the minimum\",\"details\":[{\"field\":\"/cookie/session\",\"code\":\"duplicate\"},{\"field\":\"/cookie/n\",\"code\":\"minimum\"}]}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn test_a_cookie_is_documented_in_cookie[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = cookie_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            let doc = web.openapi(heap, ar, sr, "T", "1");
+            borrow doc as &d in {
+                test.assert(bytes.equal(buffer.bytes(d), "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"getA\",\"parameters\":[{\"name\":\"session\",\"in\":\"cookie\",\"required\":true,\"schema\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}},{\"name\":\"n\",\"in\":\"cookie\",\"required\":false,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9,\"default\":3}},{\"name\":\"theme\",\"in\":\"cookie\",\"required\":false,\"schema\":{\"type\":\"string\",\"enum\":[\"light\",\"dark\"],\"default\":\"light\"}},{\"name\":\"X-Trace\",\"in\":\"header\",\"required\":false,\"schema\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}}],\"responses\":{}}},\"/b\":{\"get\":{\"operationId\":\"getB\",\"parameters\":[{\"name\":\"a/b~c\",\"in\":\"cookie\",\"required\":false,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}},{\"name\":\"q\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}}],\"responses\":{}}}},\"components\":{\"schemas\":{}}}"));
+            }
+            buffer.drop(heap, doc);
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}

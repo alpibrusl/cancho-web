@@ -53,7 +53,7 @@ pub res struct Api {
 
 // Record layout, `rec_width()` ints each:
 //   operation: 1, path_off, path_len, method, id_off, id_len, documented, the first of its security records (a chain through field 7 of them), or -1
-//   parameter: 2, op, where (0 path, 1 query, 2 header), name_off, name_len, node, required, the next parameter of the op (a record index, or -1)
+//   parameter: 2, op, where (0 path, 1 query, 2 header, 3 cookie), name_off, name_len, node, required, the next parameter of the op (a record index, or -1)
 //   response:  3, op, status, text_off, text_len, node (-1 none, -2 problem), header_off, header_len
 //   component: 4, name_off, name_len, node, 0, 0, 0, 0
 //   body:      5, op, node, optional (1: the body may be left out), 0, 0, 0, 0
@@ -68,7 +68,8 @@ pub res struct Api {
 //   mount:     14, text_off, text_len, 0, 0, 0, 0, 0      (the prefix the API is served under, §14; the latest is `index[0]`)
 //   text default: 15, the parameter's record, text_off, text_len, 0, 0, 0, 0      (§12)
 //   item:      16, op (-1: the API's default), template_off, template_len, 0, 0, 0, 0      (one error of a form's `${errors}`, §15)
-// A parameter's `where` is 0 path, 1 query, 2 header. A response's node is -1 none, -2 problem, -3 error, -4 plain text, -5 a refusal
+//   always:    17, text_off, text_len, 0, 0, 0, 0, 0      (header lines on every answer the layer writes, §18; the latest is the declaration)
+// A parameter's `where` is 0 path, 1 query, 2 header, 3 cookie (§17). A response's node is -1 none, -2 problem, -3 error, -4 plain text, -5 a refusal
 // (in the operation's form if it has one, else the problem response, §15). The form and item records are read in `src/refusals.cho`.
 fn rec_width() -> [] int {
     return 8;
@@ -172,7 +173,7 @@ fn put_rec[&h](heap: &!h Heap, v: vec.Vec[int], a: int, b: int, c: int, d: int, 
     return vec.push(heap, r, i);
 }
 
-// GET 0, POST 1, PUT 2, PATCH 3, DELETE 4; -1 for anything else.
+// GET 0, POST 1, PUT 2, PATCH 3, DELETE 4, OPTIONS 5 (`docs/design.md` §16); -1 for anything else.
 fn method_code[&m](method: &m [byte]) -> [] int {
     if bytes.equal(method, "GET") {
         return 0;
@@ -188,6 +189,9 @@ fn method_code[&m](method: &m [byte]) -> [] int {
     }
     if bytes.equal(method, "DELETE") {
         return 4;
+    }
+    if bytes.equal(method, "OPTIONS") {
+        return 5;
     }
     return 0 - 1;
 }
@@ -205,7 +209,10 @@ fn method_key(code: int) -> [] &static [byte] {
     if code == 3 {
         return "patch";
     }
-    return "delete";
+    if code == 4 {
+        return "delete";
+    }
+    return "options";
 }
 
 fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte], documented: int) -> [heap] (Api, int) {
@@ -229,7 +236,7 @@ fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &
 
 // A documented operation: routed, and written into the OpenAPI `paths`. Answers the
 // api and the route id (`-1` and nothing registered for a method other than GET,
-// POST, PUT, PATCH, DELETE). `pattern` is a `std.route` pattern (`/users/:id`); the
+// POST, PUT, PATCH, DELETE, OPTIONS). `pattern` is a `std.route` pattern (`/users/:id`); the
 // document writes it as `/users/{id}`.
 pub fn operation[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte]) -> [heap] (Api, int) {
     return declare(heap, a, method, pattern, operation_id, 1);
@@ -330,6 +337,16 @@ pub fn header_param[&h, &n](heap: &!h Heap, a: Api, op: int, name: &n [byte], no
         flag = 1;
     }
     return param(heap, a, op, 2, name, node, flag);
+}
+
+// A cookie of `op` (`session`), read from the request's `Cookie` header and documented as a cookie parameter (`docs/design.md` §17). Its
+// name is compared exactly; its value is judged as sent; a cookie named twice is refused; cookies `op` does not declare are ignored.
+pub fn cookie_param[&h, &n](heap: &!h Heap, a: Api, op: int, name: &n [byte], node: int, required: bool) -> [heap] Api {
+    var flag = 0;
+    if required {
+        flag = 1;
+    }
+    return param(heap, a, op, 3, name, node, flag);
 }
 
 fn words[&h, &d](heap: &!h Heap, a: Api, op: int, kind: int, what: &d [byte]) -> [heap] Api {
@@ -1172,8 +1189,10 @@ fn put_error[&h, &n](heap: &!h Heap, eb: buffer.Buffer, first: bool, place: int,
         ptr = buffer.append(heap, ptr, "/path/");
     } else if place == 1 {
         ptr = buffer.append(heap, ptr, "/query/");
-    } else {
+    } else if place == 2 {
         ptr = buffer.append(heap, ptr, "/header/");
+    } else {
+        ptr = buffer.append(heap, ptr, "/cookie/");
     }
     ptr = put_segment(heap, ptr, name);
     if plain {
@@ -1254,12 +1273,20 @@ fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i:
                 twice = true;
             }
         }
-    } else {
+    } else if place == 2 {
         let h = http.find_header(request, table, text_of(api, rec(api, i, 3) + rec(api, i, 4), rec(api, i, 4)));
         if h >= 0 {
             found = true;
             from = table[16 + 4 * h + 2];
             to = table[16 + 4 * h + 3];
+        }
+    } else {
+        let (cf, ct, again) = find_cookie(request, table, name);
+        if cf >= 0 {
+            found = true;
+            from = cf;
+            to = ct;
+            twice = again;
         }
     }
     var code = 0;
@@ -1280,7 +1307,7 @@ fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i:
         }
     } else if twice {
         code = err_duplicate();
-    } else if place == 2 {
+    } else if place >= 2 {
         code = schema.check_text(sc, node, request[from..to]);
         if code == 0 {
             let (xa, xb) = slot_value(sc, node, request[from..to], from, to);
@@ -1307,6 +1334,78 @@ fn check_param[&a, &s, &q, &t, &p, &g, &x](api: &a Api, sc: &s schema.Schema, i:
     args[2 * k] = va;
     args[2 * k + 1] = vb;
     return code;
+}
+
+fn blank(c: int) -> [] bool {
+    return c == 32 || c == 9;
+}
+
+// Whether header `h` of the request is named `Cookie`, in any case.
+fn is_cookie_header[&q, &t](request: &q [byte], table: &t [int], h: int) -> [] bool {
+    let name = http.header_name(request, table, h);
+    let want = "cookie";
+    if len(name) != len(want) {
+        return false;
+    }
+    var i = 0;
+    while i < len(want) {
+        if lower_byte(int_of(name[i])) != int_of(want[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The cookie `name` of the request (§17): where its value begins and ends in `request`, or (-1, -1), and whether it is named again. Every
+// `Cookie` line is read, in order; a piece between two `;` loses its spaces and tabs at both ends and is split at its first `=` (a piece
+// with none is no cookie); the name is compared exactly; a value in double quotes is what is between them.
+fn find_cookie[&q, &t, &n](request: &q [byte], table: &t [int], name: &n [byte]) -> [] (int, int, bool) {
+    var from = 0 - 1;
+    var to = 0 - 1;
+    var twice = false;
+    var h = 0;
+    while h < http.header_count(table) && !twice {
+        if is_cookie_header(request, table, h) {
+            let end = table[16 + 4 * h + 3];
+            var at = table[16 + 4 * h + 2];
+            while at <= end && !twice {
+                var stop = at;
+                while stop < end && int_of(request[stop]) != 59 {
+                    stop = stop + 1;
+                }
+                var a = at;
+                while a < stop && blank(int_of(request[a])) {
+                    a = a + 1;
+                }
+                var b = stop;
+                while b > a && blank(int_of(request[b - 1])) {
+                    b = b - 1;
+                }
+                var eq = a;
+                while eq < b && int_of(request[eq]) != 61 {
+                    eq = eq + 1;
+                }
+                if eq < b && bytes.equal(request[a..eq], name) {
+                    var va = eq + 1;
+                    var vb = b;
+                    if vb - va >= 2 && int_of(request[va]) == 34 && int_of(request[vb - 1]) == 34 {
+                        va = va + 1;
+                        vb = vb - 1;
+                    }
+                    if from < 0 {
+                        from = va;
+                        to = vb;
+                    } else {
+                        twice = true;
+                    }
+                }
+                at = stop + 1;
+            }
+        }
+        h = h + 1;
+    }
+    return (from, to, twice);
 }
 
 // The next key of `query`, from `start` on, that no declared query parameter of the operation (whose first parameter record is
@@ -1478,7 +1577,7 @@ fn answer_problem[&h, &t, &d](heap: &!h Heap, out: buffer.Buffer, status: int, t
 }
 
 // The 422 for parameters: `count` errors found, `eb` the entries of the first of them.
-fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb: &e buffer.Buffer, keep: bool) -> [heap] buffer.Buffer {
+fn answer_parameters[&h, &e, &x](heap: &!h Heap, out: buffer.Buffer, count: int, eb: &e buffer.Buffer, keep: bool, extra: &x [byte]) -> [heap] buffer.Buffer {
     var body = buffer.append(heap, buffer.empty(heap, 256), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":");
     body = buffer.push_nat(heap, body, count);
     body = buffer.append(heap, body, ",\"errors\":[");
@@ -1486,7 +1585,7 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
     body = buffer.append(heap, body, "]}");
     var answer = out;
     borrow body as &bb in {
-        answer = http.respond_head_with(heap, answer, 422, "application/problem+json", len(buffer.bytes(bb)), keep, "");
+        answer = http.respond_head_with(heap, answer, 422, "application/problem+json", len(buffer.bytes(bb)), keep, extra);
         answer = buffer.append(heap, answer, buffer.bytes(bb));
     }
     buffer.drop(heap, body);
@@ -1499,7 +1598,8 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
 //   * `id >= 1`: the route matched and every declared parameter is valid; `args` holds them
 //     (`slot`, `int_arg`, `present`, ...). `out` is untouched.
 //   * `answered()`: `out` holds the whole answer, ready to send -- the 404 for no such path, the 405 with
-//     `Allow`, or the 422 listing what was wrong. The handler does not run.
+//     `Allow`, the 204 with `Allow` for an `OPTIONS` to a path that did not declare it (§16), or the 422 listing what was wrong.
+//     The handler does not run.
 //   * `not_mine()`, only for an API that is `mount`ed: the path is not under its prefix. `out` is untouched; the request is the
 //     application's. Under the prefix, the rest of the path is what is routed (§14).
 //
@@ -1519,18 +1619,28 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
         return (answer_refusal(heap, api, 0 - 1, out, 404, "Not Found", "no such route", keep, ""), answered());
     }
     if id == 0 - 2 {
+        // The methods of the path, and `OPTIONS`, which the layer answers for a path that did not declare it (§16).
         var extra = buffer.append(heap, buffer.empty(heap, 48), "Allow: ");
         extra = route.allowed(heap, api.router, routed, params, extra);
+        if route.find(api.router, "OPTIONS", routed, params) < 0 {
+            extra = buffer.append(heap, extra, ", OPTIONS");
+        }
         extra = buffer.append(heap, extra, "\r\n");
         var answer = out;
         borrow extra as &eb in {
-            if form_of(api, 0 - 1) >= 0 {
-                answer = answer_refusal(heap, api, 0 - 1, answer, 405, "Method Not Allowed", "method not allowed", keep, buffer.bytes(eb));
-            } else {
-                let refusal = "{\"error\":\"method not allowed\"}";
-                answer = http.respond_head_with(heap, answer, 405, "application/json", len(refusal), keep, buffer.bytes(eb));
-                answer = buffer.append(heap, answer, refusal);
+            let all = with_always(heap, api, buffer.bytes(eb));
+            borrow all as &lb in {
+                if bytes.equal(http.method(request, table), "OPTIONS") {
+                    answer = http.respond_no_content(heap, answer, 204, keep, buffer.bytes(lb));
+                } else if form_of(api, 0 - 1) >= 0 {
+                    answer = answer_refusal(heap, api, 0 - 1, answer, 405, "Method Not Allowed", "method not allowed", keep, buffer.bytes(eb));
+                } else {
+                    let refusal = "{\"error\":\"method not allowed\"}";
+                    answer = http.respond_head_with(heap, answer, 405, "application/json", len(refusal), keep, buffer.bytes(lb));
+                    answer = buffer.append(heap, answer, refusal);
+                }
             }
+            buffer.drop(heap, all);
         }
         buffer.drop(heap, extra);
         return (answer, answered());
@@ -1547,7 +1657,11 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
                 answer = answer_listed(heap, api, id, answer, 422, buffer.bytes(er), lr, keep);
             }
         } else {
-            answer = answer_parameters(heap, answer, count, er, keep);
+            let all = with_always(heap, api, "");
+            borrow all as &lb in {
+                answer = answer_parameters(heap, answer, count, er, keep, buffer.bytes(lb));
+            }
+            buffer.drop(heap, all);
         }
     }
     vec.drop(heap, list);

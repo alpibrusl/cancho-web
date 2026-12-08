@@ -6,7 +6,8 @@
 
 What is held to the document: the operations the document says need a credential answer 401 without one, 403 with a
 credential that opens another door, and pass with one that opens this; every status the service answers is a status the
-document declares for that operation; and the access log names the path and never the query string or a token.
+document declares for that operation; every answer, the layer's and the example's, carries the lines declared with
+`web.always_headers` once each; and the access log names the path and never the query string or a token.
 """
 import http.client
 import json
@@ -23,6 +24,7 @@ BIN = os.environ.get("BIN")
 ADMIN, INGEST = "adm1n-s3cret", "1ngest-s3cret"
 PROC = PORT = DOC = None
 LOG = []
+ALWAYS = (("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"))
 
 
 def free_port():
@@ -63,6 +65,8 @@ def call(method, path, token=None, header=None):
     r = c.getresponse()
     body = r.read()
     c.close()
+    for name, value in ALWAYS:
+        assert r.headers.get_all(name) == [value], (method, path, r.status, name, r.headers.get_all(name))
     declared = DOC["paths"].get(path.split("?")[0], {}).get(method.lower()) if DOC else None
     if declared is not None:
         assert str(r.status) in declared["responses"], (method, path, r.status, "is not a status the document declares")
@@ -117,6 +121,18 @@ class Guard(unittest.TestCase):
     def test_routing_and_parameter_refusals_come_first_and_are_public(self):
         self.assertEqual(call("GET", "/nope")[0], 404)
         self.assertEqual(call("DELETE", "/report")[0], 405)
+
+    def test_every_answer_carries_the_declared_lines_once(self):
+        # `call` checks each answer for the three lines; here, one answer of each kind, and the 204 of an `OPTIONS`.
+        seen = set()
+        for method, path, token in (("GET", "/health", None), ("POST", "/events", INGEST), ("GET", "/report", None),
+                                    ("GET", "/report", INGEST), ("GET", "/nope", None), ("DELETE", "/report", None),
+                                    ("OPTIONS", "/report", None), ("GET", "/openapi.json", None)):
+            status, r, _ = call(method, path, token=token)
+            seen.add(status)
+            if status == 204:
+                self.assertEqual(r.getheader("Allow"), "GET, OPTIONS")
+        self.assertEqual(seen, {200, 202, 401, 403, 404, 405, 204})
 
     def test_the_log_names_the_path_and_never_the_query_or_a_token(self):
         call("GET", "/health?token=" + ADMIN + "&x=1")

@@ -8,6 +8,8 @@ Two copies run: one mounted at `/api` and one at the root. What is held (`docs/d
 its own refusals included (404, 405, 422); a path outside it, the same path without the prefix, `/apix/...` and `/api` itself are answered
 by the application, not the layer; the document says `servers: [{"url": "/api"}]`, is valid OpenAPI 3.1, and every answer of the API
 conforms to it, which Schemathesis also checks from the document alone; the copy at the root is as an API that was never mounted.
+An `OPTIONS` (section 16) to a path the API has is the layer's 204 with `Allow` and no CORS header, except on `/items`, which declares its
+own and answers it with its CORS policy; outside the prefix it is the application's.
 """
 import http.client
 import json
@@ -100,7 +102,7 @@ class UnderThePrefix(unittest.TestCase):
         status, r, body = call(MOUNTED, "GET", "/api/")
         self.assertEqual((status, r.getheader("Content-Type")), (404, "application/problem+json"))
         status, r, body = call(MOUNTED, "POST", "/api/items")
-        self.assertEqual((status, r.getheader("Allow")), (405, "GET"))
+        self.assertEqual((status, r.getheader("Allow")), (405, "GET, OPTIONS"))
         status, r, body = call(MOUNTED, "GET", "/api/items?limit=101")
         self.assertEqual(status, 422)
         self.assertEqual(json.loads(body)["errors"][0]["pointer"], "/query/limit")
@@ -113,6 +115,41 @@ class UnderThePrefix(unittest.TestCase):
                              ("GET", "/api?limit=0"), ("GET", "/%61pi/items"), ("GET", "/openapi.json"), ("POST", "/items")]:
             status, r, body = call(MOUNTED, method, path)
             self.assertEqual((status, r.getheader("Content-Type"), body), (404, "text/plain; charset=utf-8", b"no such file\n"), (method, path))
+
+
+def headers(r):
+    return {k.lower(): v for k, v in r.getheaders()}
+
+
+class Options(unittest.TestCase):
+    def test_the_layer_answers_options_with_allow_and_nothing_else(self):
+        for port, prefix in [(MOUNTED, "/api"), (ROOT_PORT, "")]:
+            for path, allow in [("/health", "GET, OPTIONS"), ("/items/3", "GET, OPTIONS"), ("/items/abc", "GET, OPTIONS")]:
+                status, r, body = call(port, "OPTIONS", prefix + path)
+                self.assertEqual((status, body), (204, b""), path)
+                self.assertEqual(headers(r), {"allow": allow, "connection": "keep-alive"}, path)
+
+    def test_an_options_the_application_declared_is_its_own(self):
+        for port, prefix in [(MOUNTED, "/api"), (ROOT_PORT, "")]:
+            status, r, body = call(port, "OPTIONS", prefix + "/items")
+            self.assertEqual((status, body), (204, b""))
+            self.assertEqual(headers(r), {"allow": "GET, OPTIONS", "access-control-allow-origin": "*",
+                                          "access-control-allow-methods": "GET", "connection": "keep-alive"})
+        declared = DOC["paths"]["/items"]["options"]
+        self.assertEqual(declared["operationId"], "itemsOptions")
+        self.assertIn("Access-Control-Allow-Origin", declared["responses"]["204"]["headers"])
+        # The layer's own is not an operation: no other path documents `options`.
+        self.assertEqual([p for p in DOC["paths"] if "options" in DOC["paths"][p]], ["/items"])
+
+    def test_no_route_and_a_path_outside_the_prefix(self):
+        status, r, body = call(MOUNTED, "OPTIONS", "/api/nope")
+        self.assertEqual((status, r.getheader("Content-Type")), (404, "application/problem+json"))
+        for path in ["/items", "/api", "*"]:
+            status, r, body = call(MOUNTED, "OPTIONS", path)
+            self.assertEqual((status, body), (404, b"no such file\n"), path)
+        self.assertEqual(call(ROOT_PORT, "OPTIONS", "*")[0], 404)
+        status, r, body = call(MOUNTED, "HEAD", "/api/health")
+        self.assertEqual((status, r.getheader("Allow")), (405, "GET, OPTIONS"))
 
 
 class TheDocument(unittest.TestCase):

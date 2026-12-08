@@ -1,0 +1,271 @@
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.test;
+import schema;
+import web;
+
+// `OPTIONS` answered from the declaration (`docs/design.md` section 16): the layer's 204 with `Allow` for a path that did not declare
+// `OPTIONS`, the 405's `Allow` with `OPTIONS` in it, an `OPTIONS` the application declared routed to it, and the same under a mount.
+// Every expected answer is written out whole, head included, from the declarations, not from the output.
+
+// What `web.dispatch` does with `raw`: the whole answer it wrote, or `#` and the route id, or `not mine`; with `#`, `|a,b` for each of
+// the first `nargs` slots.
+fn dispatched[&h, &a, &s, &r](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], keep: bool, nargs: int) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    let params = box_slice(heap, 2 * web.most_params(api) + 2, 0);
+    let args = box_slice(heap, web.most_args(api), 0);
+    let scratch = box_slice(heap, 64, byte_of(0));
+    var result = buffer.empty(heap, 64);
+    borrow mut table as &!tw in {
+        test.assert(http.parse(raw, contents(tw)) >= 0);
+        borrow mut params as &!pw in {
+            borrow mut args as &!aw in {
+                borrow mut scratch as &!cw in {
+                    let (answer, id) = web.dispatch(heap, api, sc, raw, contents(tw), contents(pw), contents(aw), contents(cw), buffer.empty(heap, 64), keep);
+                    if id == web.answered() {
+                        borrow answer as &ab in {
+                            result = buffer.append(heap, result, buffer.bytes(ab));
+                        }
+                    } else if id == web.not_mine() {
+                        borrow answer as &ab in {
+                            test.assert_eq(buffer.size(ab), 0);
+                        }
+                        result = buffer.append(heap, result, "not mine");
+                    } else {
+                        result = buffer.push_nat(heap, buffer.append(heap, result, "#"), id);
+                        let seen = contents(aw);
+                        var k = 0;
+                        while k < nargs {
+                            result = buffer.push(heap, result, byte_of(124));
+                            result = buffer.push_nat(heap, result, seen[2 * k]);
+                            result = buffer.push(heap, result, byte_of(44));
+                            result = buffer.push_nat(heap, result, seen[2 * k + 1]);
+                            k = k + 1;
+                        }
+                    }
+                    buffer.drop(heap, answer);
+                }
+            }
+        }
+    }
+    unbox_slice(heap, scratch);
+    unbox_slice(heap, args);
+    unbox_slice(heap, params);
+    unbox_slice(heap, table);
+    return result;
+}
+
+fn is[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], keep: bool, nargs: int, want: &w [byte]) -> [heap] int {
+    let got = dispatched(heap, api, sc, raw, keep, nargs);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), want));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+// The layer's answer to an `OPTIONS`: no body, no `Content-Length`, no `Content-Type`.
+fn no_content[&h, &w](heap: &!h Heap, allow: &w [byte], keep: bool) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, 96), "HTTP/1.1 204 No Content\r\nConnection: ");
+    if keep {
+        b = buffer.append(heap, b, "keep-alive");
+    } else {
+        b = buffer.append(heap, b, "close");
+    }
+    b = buffer.append(heap, b, "\r\nAllow: ");
+    b = buffer.append(heap, b, allow);
+    return buffer.append(heap, b, "\r\n\r\n");
+}
+
+fn allows[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], keep: bool, allow: &w [byte]) -> [heap] int {
+    let want = no_content(heap, allow, keep);
+    borrow want as &wb in {
+        is(heap, api, sc, raw, keep, 0, buffer.bytes(wb));
+    }
+    buffer.drop(heap, want);
+    return 0;
+}
+
+// The 405 of `examples/users`, with `allow`.
+fn not_allowed[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], allow: &w [byte]) -> [heap] int {
+    var want = buffer.append(heap, buffer.empty(heap, 160), "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: 30\r\nConnection: keep-alive\r\nAllow: ");
+    want = buffer.append(heap, want, allow);
+    want = buffer.append(heap, want, "\r\n\r\n{\"error\":\"method not allowed\"}");
+    borrow want as &wb in {
+        is(heap, api, sc, raw, true, 0, buffer.bytes(wb));
+    }
+    buffer.drop(heap, want);
+    return 0;
+}
+
+fn no_route() -> [] &static [byte] {
+    return "HTTP/1.1 404 Not Found\r\nContent-Type: application/problem+json\r\nContent-Length: 80\r\nConnection: keep-alive\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}";
+}
+
+// /health        GET
+// /items         GET (?limit 1..100), POST
+// /items/:id     GET, DELETE (:id 1..99)
+// /notes         GET, and OPTIONS declared by the application (?x 1..9)
+fn options_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    var s = schema.empty(heap);
+    let (s1, limit) = schema.new_int(heap, s, 1, 100);
+    let (s2, id) = schema.new_int(heap, s1, 1, 99);
+    let (s3, x) = schema.new_int(heap, s2, 1, 9);
+    s = s3;
+    var api = web.empty(heap);
+    let (a1, health) = web.operation(heap, api, "GET", "/health", "health");
+    let (a2, list) = web.operation(heap, a1, "GET", "/items", "listItems");
+    api = web.query_param(heap, a2, list, "limit", limit, false);
+    let (a3, create) = web.operation(heap, api, "POST", "/items", "createItem");
+    let (a4, one) = web.operation(heap, a3, "GET", "/items/:id", "getItem");
+    api = web.path_param(heap, a4, one, "id", id);
+    let (a5, gone) = web.operation(heap, api, "DELETE", "/items/:id", "deleteItem");
+    api = web.path_param(heap, a5, gone, "id", id);
+    let (a6, notes) = web.operation(heap, api, "GET", "/notes", "listNotes");
+    let (a7, asked) = web.operation(heap, a6, "OPTIONS", "/notes", "notesOptions");
+    api = web.query_param(heap, a7, asked, "x", x, false);
+    test.assert_eq(asked, 7);
+    return (api, s);
+}
+
+fn test_options_to_a_declared_path_is_the_layers_204_with_allow[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = options_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            allows(heap, ar, sr, "OPTIONS /health HTTP/1.0\r\n\r\n", true, "GET, OPTIONS");
+            allows(heap, ar, sr, "OPTIONS /items HTTP/1.0\r\n\r\n", true, "GET, POST, OPTIONS");
+            allows(heap, ar, sr, "OPTIONS /items/5 HTTP/1.0\r\n\r\n", true, "GET, DELETE, OPTIONS");
+            allows(heap, ar, sr, "OPTIONS /health HTTP/1.1\r\nHost: a\r\n\r\n", false, "GET, OPTIONS");
+            // There is no operation, so nothing of the request is judged: not the query, not the path's values.
+            allows(heap, ar, sr, "OPTIONS /items?limit=0&nope=1 HTTP/1.0\r\n\r\n", true, "GET, POST, OPTIONS");
+            allows(heap, ar, sr, "OPTIONS /items/abc HTTP/1.0\r\n\r\n", true, "GET, DELETE, OPTIONS");
+            // A method is case-sensitive: `options` is not `OPTIONS`, and is a method the path does not have.
+            not_allowed(heap, ar, sr, "options /health HTTP/1.0\r\n\r\n", "GET, OPTIONS");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// `Allow` is what the resource answers: `OPTIONS` now, `HEAD` not (the layer does not answer it, so it is a 405 like any other).
+fn test_the_405_lists_options_and_not_head[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = options_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            not_allowed(heap, ar, sr, "PUT /items HTTP/1.0\r\n\r\n", "GET, POST, OPTIONS");
+            not_allowed(heap, ar, sr, "HEAD /health HTTP/1.0\r\n\r\n", "GET, OPTIONS");
+            not_allowed(heap, ar, sr, "PATCH /items/5 HTTP/1.0\r\n\r\n", "GET, DELETE, OPTIONS");
+            // A path that declared `OPTIONS` lists it once, where it was declared.
+            not_allowed(heap, ar, sr, "DELETE /notes HTTP/1.0\r\n\r\n", "GET, OPTIONS");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn test_options_to_no_route_is_the_404[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = options_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "OPTIONS /nope HTTP/1.0\r\n\r\n", true, 0, no_route());
+            is(heap, ar, sr, "OPTIONS * HTTP/1.0\r\n\r\n", true, 0, no_route());
+            is(heap, ar, sr, "OPTIONS /items/5/more HTTP/1.0\r\n\r\n", true, 0, no_route());
+            is(heap, ar, sr, "OPTIONS / HTTP/1.0\r\n\r\n", true, 0, no_route());
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// An `OPTIONS` the application declared is an operation: routed to its id, its parameters judged, a bad one the 422.
+fn test_an_options_the_application_declared_is_routed_to_it[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = options_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "OPTIONS /notes HTTP/1.0\r\n\r\n", true, 1, "#7|0,0");
+            is(heap, ar, sr, "OPTIONS /notes?x=5 HTTP/1.0\r\n\r\n", true, 1, "#7|5,1");
+            is(heap, ar, sr, "GET /notes HTTP/1.0\r\n\r\n", true, 0, "#6");
+            is(heap, ar, sr, "OPTIONS /notes?x=0 HTTP/1.0\r\n\r\n", true, 0, "HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/problem+json\r\nContent-Length: 160\r\nConnection: keep-alive\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"count\":1,\"errors\":[{\"pointer\":\"/query/x\",\"code\":\"minimum\",\"detail\":\"is below the minimum\"}]}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// The 204 is not a refusal: an API with an error form answers it the same, with no body in the form.
+fn test_an_error_form_does_not_shape_the_204[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = options_api(heap);
+    let api = web.error_form(heap, a, 0 - 1, "application/json", "{\"error\":{\"status\":${status},\"message\":\"$\"}}");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            allows(heap, ar, sr, "OPTIONS /items HTTP/1.0\r\n\r\n", true, "GET, POST, OPTIONS");
+            is(heap, ar, sr, "PUT /items HTTP/1.0\r\n\r\n", true, 0, "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: keep-alive\r\nAllow: GET, POST, OPTIONS\r\n\r\n{\"error\":{\"status\":405,\"message\":\"method not allowed\"}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// Under a mount, the same under the prefix; outside it, an `OPTIONS` is the application's, `*` included.
+fn test_options_under_a_mount[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = options_api(heap);
+    let api = web.mount(heap, a, "/api");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            allows(heap, ar, sr, "OPTIONS /api/items HTTP/1.0\r\n\r\n", true, "GET, POST, OPTIONS");
+            allows(heap, ar, sr, "OPTIONS /api/items/5 HTTP/1.0\r\n\r\n", true, "GET, DELETE, OPTIONS");
+            is(heap, ar, sr, "OPTIONS /api/notes?x=5 HTTP/1.0\r\n\r\n", true, 1, "#7|5,1");
+            not_allowed(heap, ar, sr, "PUT /api/items HTTP/1.0\r\n\r\n", "GET, POST, OPTIONS");
+            is(heap, ar, sr, "OPTIONS /api/nope HTTP/1.0\r\n\r\n", true, 0, no_route());
+            is(heap, ar, sr, "OPTIONS /items HTTP/1.0\r\n\r\n", true, 0, "not mine");
+            is(heap, ar, sr, "OPTIONS /api HTTP/1.0\r\n\r\n", true, 0, "not mine");
+            is(heap, ar, sr, "OPTIONS * HTTP/1.0\r\n\r\n", true, 0, "not mine");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// A declared `OPTIONS` is documented under `options`, like any operation; the layer's own is not an operation and is not written.
+// `OPTIONS` is the only method added: `HEAD` and a method in another case are still not declared.
+fn test_a_declared_options_is_documented_and_the_layers_is_not[&h](heap: &!h Heap) -> [heap] int {
+    let (s, flag) = schema.new_bool(heap, schema.empty(heap));
+    var api = web.empty(heap);
+    let (a1, get) = web.operation(heap, api, "GET", "/a", "getA");
+    api = web.respond(heap, a1, get, 200, "it", flag);
+    let (a2, head) = web.operation(heap, api, "HEAD", "/a", "headA");
+    let (a3, lower) = web.operation(heap, a2, "options", "/a", "lowerA");
+    test.assert_eq(head, 0 - 1);
+    test.assert_eq(lower, 0 - 1);
+    borrow a3 as &ar in {
+        borrow s as &sr in {
+            let doc = web.openapi(heap, ar, sr, "T", "1");
+            borrow doc as &d in {
+                test.assert(bytes.equal(buffer.bytes(d), "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"getA\",\"responses\":{\"200\":{\"description\":\"it\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"schemas\":{}}}"));
+            }
+            buffer.drop(heap, doc);
+        }
+    }
+    let (a4, asked) = web.operation(heap, a3, "OPTIONS", "/a", "aOptions");
+    api = web.respond_empty(heap, a4, asked, 204, "the options");
+    test.assert_eq(asked, 2);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            let doc = web.openapi(heap, ar, sr, "T", "1");
+            borrow doc as &d in {
+                test.assert(bytes.equal(buffer.bytes(d), "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"getA\",\"responses\":{\"200\":{\"description\":\"it\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}},\"options\":{\"operationId\":\"aOptions\",\"responses\":{\"204\":{\"description\":\"the options\"}}}}},\"components\":{\"schemas\":{}}}"));
+            }
+            buffer.drop(heap, doc);
+        }
+    }
+    test.assert_eq(web.drop(heap, api), 2);
+    schema.drop(heap, s);
+    return 0;
+}
