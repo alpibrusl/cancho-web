@@ -11,7 +11,7 @@
 > [below](#against-go-and-a-hand-written-c-server).
 >
 > **Every number in this file was measured by 2026-10-08**, with the compiler CI pinned then (cancho `a4572ea` for the run of that day,
-> earlier ones for the first run); none was re-measured when the pin moved (CI builds with cancho `cb0d734b` now).
+> earlier ones for the first run); none was re-measured when the pin moved (CI builds with cancho `dee12353` now).
 >
 > **These are the tables of the first run.** The run of 2026-10-08, on that day's code and a slower VM, and the two-core comparison are at
 > [the end](#the-run-of-2026-10-08-and-what-changed-since-the-first); the README and the project page quote that run.

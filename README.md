@@ -32,7 +32,8 @@ declares it once: every refusal the layer writes, a body's included, is then in 
 ([`docs/design.md`](docs/design.md) §15, `examples/formed`). An `OPTIONS` to a declared path is answered by the layer, a 204 with `Allow`,
 unless the application declared one itself ([`docs/design.md`](docs/design.md) §16). A cookie is a parameter like the others, read from the
 `Cookie` header ([`docs/design.md`](docs/design.md) §17). Header lines declared once on the API are written on every answer the layer
-writes, its refusals and its 204 included ([`docs/design.md`](docs/design.md) §18).
+writes, its refusals and its 204 included ([`docs/design.md`](docs/design.md) §18). A path parameter can be part of a segment, in the
+custom-method style `POST /tasks/{id}:cancel` or as `GET /files/{name}.json` ([`docs/design.md`](docs/design.md) §19).
 
 ## What you get
 
@@ -50,6 +51,12 @@ writes, its refusals and its 204 included ([`docs/design.md`](docs/design.md) §
   application puts the same lines on its answers with `web.always_headers_of(api)`. A name the layer writes (`Content-Type`,
   `Content-Length`, `Connection`, `Transfer-Encoding`, `Allow`, `WWW-Authenticate`), a name given twice and a malformed line are refused
   at declaration, each with a rule tag (`web.always_headers_take`, `web.always_headers_rule`).
+* **A parameter that is part of a segment.** `web.operation(heap, api, "POST", "/tasks/{id}:cancel", "cancelTask")`: one `{name}` a
+  segment, with literal text before it, after it, or neither (`:id` and `{id}` are the same). The most specific template that fits a path
+  claims it, whatever the order of declaration: a literal segment over literal text beside a parameter (`/tasks/{id}:cancel` over
+  `/tasks/{id}`, so `GET /tasks/7:cancel` is a 405 that lists `POST`), over a bare parameter (`/items/latest` over `/items/{id}`); the
+  document writes the template as declared. An empty name, an unpaired brace, `{a}-{b}`, and a template that fits exactly the paths of another are refused at
+  declaration, each with a rule tag (`web.template_takes`, `web.template_rule`).
 * **A contract that is a file.** The served document is byte for byte the checked-in `openapi.json`, and Schemathesis generates requests from it.
 * **Who may call, declared and enforced.** Bearer schemes, `require` and `no_auth` are written to the document and can be read back, and `web.guard` checks a request against them: 401, 403, or through. The tokens are data, not a callback.
 * **Under a prefix, beside a site.** `web.mount(heap, api, "/api")` serves the API, declared without the prefix, under `/api/`; `dispatch`
@@ -360,7 +367,7 @@ gets the id; the document writes it under `options`, and the layer's own answer 
 §16, `examples/mounted`).
 
 `web` is also a package, so a project does not copy it: `scripts/publish.sh` writes the store
-[`.cancho-vcs`](.cancho-vcs) from `src/web.cho`, `src/openapi.cho` and `src/refusals.cho` (one module, published as one source), with `cancho-schema` recorded as its requirement, and a project's
+[`.cancho-vcs`](.cancho-vcs) from `src/web.cho`, `src/openapi.cho`, `src/refusals.cho` and `src/templates.cho` (one module, published as one source), with `cancho-schema` recorded as its requirement, and a project's
 `cancho.toml` names it (`[dependencies.web]`, `git`, a `rev` that has the store, `path = ".cancho-vcs"`; the project
 names `cancho-schema` too, to import it). CI checks that the committed store is what the source publishes
 (`scripts/publish.sh --check`).
@@ -446,7 +453,7 @@ On **two cores each** (two processes sharing a port, against FastAPI's two worke
 narrows and does not close: 19-25x, against 23-27x on one core. One cancho process is 13-15x ahead of two FastAPI workers.
 
 Every figure in this section was measured by 2026-10-08 with the compiler CI pinned then (cancho `a4572ea`), and was not re-measured
-when the pin moved (CI builds with `cb0d734b` now). One 4-vCPU VM, one run; repeats differ by about 5% (a create by up to 10%). **The first run, on a faster VM and before
+when the pin moved (CI builds with `dee12353` now). One 4-vCPU VM, one run; repeats differ by about 5% (a create by up to 10%). **The first run, on a faster VM and before
 `web.dispatch`, had 128,972 on a read and 15-26x FastAPI**: FastAPI barely moved between the two VMs (5,216 and 4,921) and cancho did
 (0.65x), so a ratio against a Python program depends on the machine; both runs are in [`docs/benchmarks.md`](docs/benchmarks.md),
 with what each does and does not show. The page endpoint was 40,755 in the first comparison: the comparison is what found the two
@@ -458,6 +465,7 @@ causes, one in the example and one in cancho's `std.buffer`, both fixed.
 src/web.cho                the declaration layer: operations, parameters, bodies, responses -> router; dispatch, mount, guard
 src/openapi.cho            the rest of the module `web`: the OpenAPI document written from the same declaration
 src/refusals.cho           and its error forms (an API's own error shape) and `check_body`, the request body judged
+src/templates.cho          and the path templates: what an operation's path may be, refused with a rule tag at declaration
 examples/users/users.cho   the service: schemas, the declared API, handlers, store, the loop
 examples/users/openapi.json  the contract as a file, checked against what the service serves
 scripts/build.sh          fetch + verify the locked packages, then build
@@ -468,12 +476,13 @@ docs/authority-*.json     the same for guarded, mounted, formed, users_pg (it ad
 deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
 examples/guarded/         `web.guard`, `web.log_line` and `web.always_headers` on a socket; tests/guarded_e2e.py holds it to its document
-examples/mounted/         `web.mount`: the API under a prefix and a page at the root, and a declared `OPTIONS`; tests/mounted_e2e.py holds it to its document
+examples/mounted/         `web.mount`: the API under a prefix and a page at the root, a declared `OPTIONS`, `POST /items/{id}:archive` and `/items/latest`; tests/mounted_e2e.py holds it to its document
 examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape, and two cookies; tests/formed_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 tests/options_test.cho     unit tests of the `OPTIONS` answers, whole answers derived by hand
 tests/cookie_test.cho      unit tests of cookie parameters: slots, refusals and the document, derived by hand
 tests/always_test.cho      unit tests of the lines on every answer: each answer of the layer whole, and what a declaration may be
+tests/template_test.cho    unit tests of path templates: what a template may be, each refusal's tag, routing and the document
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work
                           (`ab.sh` times two builds of the service, alternated: is a change free?)

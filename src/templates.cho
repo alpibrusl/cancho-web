@@ -1,0 +1,245 @@
+module web;
+
+// Path templates: what an operation's path may be, checked when it is declared (`docs/design.md` §19).
+// The fourth file of the module `web` (`src/web.cho` is the first): its imports are the module's, written once, there.
+//
+// A template is `std.route`'s pattern (`docs/http.md` §5 of cancho): `/` and segments, each a literal, `:name` (a whole segment),
+// `*name` (the rest, last only) or `prefix{name}suffix` (one parameter, with literal text before it, after it, or neither:
+// `{id}:cancel`, `v{n}`, `{name}.json`). `std.route` traps on a malformed one; `template_takes` says why first, with a rule tag, and
+// also refuses a template that fits exactly the paths another of the same method fits, which `std.route` would take and never reach.
+
+// The parameter of the segment `t[from..to]`, as `(kind, prefix end, name start, name end)`: kind 0 a literal, 1 `:name` or
+// `prefix{name}suffix` (either may be empty), 2 `*name`, or a code of `template_takes` (as a negative number) for a segment that is none
+// of them. The prefix is `t[from..prefix end]`, the suffix `t[name end + 1..to]` for a braced one.
+fn tpl_segment[&t](t: &t [byte], from: int, to: int) -> [] (int, int, int, int) {
+    if to == from {
+        return (0 - 1, 0, 0, 0);
+    }
+    let first = int_of(t[from]);
+    var open = 0 - 1;
+    var close = 0 - 1;
+    var i = from;
+    while i < to {
+        let c = int_of(t[i]);
+        if c == 123 {
+            if open >= 0 {
+                if close >= 0 {
+                    return (0 - 4, 0, 0, 0);
+                }
+                return (0 - 3, 0, 0, 0);
+            }
+            open = i;
+        } else if c == 125 {
+            if open < 0 || close >= 0 {
+                return (0 - 3, 0, 0, 0);
+            }
+            close = i;
+        }
+        i = i + 1;
+    }
+    if first == 58 || first == 42 {
+        if open >= 0 || close >= 0 {
+            return (0 - 3, 0, 0, 0);
+        }
+        if to == from + 1 {
+            return (0 - 2, 0, 0, 0);
+        }
+        if first == 42 {
+            return (2, from, from + 1, to);
+        }
+        return (1, from, from + 1, to);
+    }
+    if open < 0 {
+        return (0, to, to, to);
+    }
+    if close < 0 {
+        return (0 - 3, 0, 0, 0);
+    }
+    if close == open + 1 {
+        return (0 - 2, 0, 0, 0);
+    }
+    return (1, open, open + 1, close);
+}
+
+// Whether two segments (each `t[from..to]`, both taken by `tpl_segment`) fit exactly the same path segments: two literals that are
+// the same text, two parameters with the same prefix and suffix (names aside: `:id` and `{id}` are one), or two rests.
+fn tpl_same_segment[&a, &b](a: &a [byte], af: int, at: int, b: &b [byte], bf: int, bt: int) -> [] bool {
+    let (ka, pa, na, ea) = tpl_segment(a, af, at);
+    let (kb, pb, nb, eb) = tpl_segment(b, bf, bt);
+    if ka == 0 && kb == 0 {
+        return bytes.equal(a[af..at], b[bf..bt]);
+    }
+    if ka == 2 || kb == 2 {
+        return ka == kb;
+    }
+    if ka == 0 || kb == 0 {
+        return false;
+    }
+    // `:id` has no prefix and no suffix; a braced one has `t[from..open]` and `t[close + 1..to]`.
+    var a_pre = a[af..af];
+    var a_suf = a[at..at];
+    if int_of(a[af]) != 58 {
+        a_pre = a[af..na - 1];
+        a_suf = a[ea + 1..at];
+    }
+    var b_pre = b[bf..bf];
+    var b_suf = b[bt..bt];
+    if int_of(b[bf]) != 58 {
+        b_pre = b[bf..nb - 1];
+        b_suf = b[eb + 1..bt];
+    }
+    return bytes.equal(a_pre, b_pre) && bytes.equal(a_suf, b_suf);
+}
+
+// Whether two templates (both taken alone) fit exactly the same paths: as many segments, each pair the same (`tpl_same_segment`).
+fn tpl_same_paths[&a, &b](a: &a [byte], b: &b [byte]) -> [] bool {
+    var i = 1;
+    var j = 1;
+    while i <= len(a) && j <= len(b) {
+        var ie = i;
+        while ie < len(a) && int_of(a[ie]) != 47 {
+            ie = ie + 1;
+        }
+        var je = j;
+        while je < len(b) && int_of(b[je]) != 47 {
+            je = je + 1;
+        }
+        if ie == i || je == j {
+            // the root template `/`, whose one segment is empty: the same only as itself
+            return ie == i && je == j && len(a) == 1 && len(b) == 1;
+        }
+        if !tpl_same_segment(a, i, ie, b, j, je) {
+            return false;
+        }
+        i = ie + 1;
+        j = je + 1;
+    }
+    return i > len(a) && j > len(b);
+}
+
+// Whether two templates that fit the same paths (`tpl_same_paths`) name their parameters alike, segment by segment: then the document
+// writes them as one path (`/items/:id` and `/items/{id}` are both `/items/{id}`).
+fn tpl_same_names[&a, &b](a: &a [byte], b: &b [byte]) -> [] bool {
+    var i = 1;
+    var j = 1;
+    while i < len(a) && j < len(b) {
+        var ie = i;
+        while ie < len(a) && int_of(a[ie]) != 47 {
+            ie = ie + 1;
+        }
+        var je = j;
+        while je < len(b) && int_of(b[je]) != 47 {
+            je = je + 1;
+        }
+        let (ka, pa, na, ea) = tpl_segment(a, i, ie);
+        let (kb, pb, nb, eb) = tpl_segment(b, j, je);
+        if ka > 0 && kb > 0 && !bytes.equal(a[na..ea], b[nb..eb]) {
+            return false;
+        }
+        i = ie + 1;
+        j = je + 1;
+    }
+    return true;
+}
+
+// What is wrong with `template`, alone: 0 nothing, or a code of `template_takes`.
+fn tpl_shape[&t](template: &t [byte]) -> [] int {
+    let n = len(template);
+    if n == 0 || int_of(template[0]) != 47 {
+        return 1;
+    }
+    if n == 1 {
+        return 0;
+    }
+    var at = 1;
+    while at <= n {
+        var end = at;
+        while end < n && int_of(template[end]) != 47 {
+            end = end + 1;
+        }
+        let (kind, a, b, c) = tpl_segment(template, at, end);
+        if kind < 0 {
+            return 0 - kind;
+        }
+        // A rest takes everything, so nothing may follow it.
+        if kind == 2 && end != n {
+            return 1;
+        }
+        at = end + 1;
+    }
+    return 0;
+}
+
+// Whether `operation` (`web.operation`, `web.internal`) takes `template` for `method`: 0, or the code of what is wrong, whose tag is
+// `template_rule(code)`: 1 not a template (no leading `/`, a `/` at the end, an empty segment, a `*name` that is not last), 2 a
+// parameter with an empty name (`{}`, `:`), 3 a brace without its partner, or one in a `:name` or `*name`, 4 two parameters in one
+// segment (`{a}-{b}`), 5 another operation of the same method that fits exactly the same paths (`/tasks/{id}` and `/tasks/:id`),
+// 6 another operation, of any method, that fits exactly the same paths with its parameters named otherwise (`/tasks/{id}` and
+// `/tasks/{key}`: OpenAPI 3.1 calls the two paths identical, and the document would have both). A method `operation` does not route is not this function's: `operation` answers -1 for it.
+pub fn template_takes[&a, &m, &t](api: &a Api, method: &m [byte], template: &t [byte]) -> [] int {
+    let shape = tpl_shape(template);
+    if shape != 0 {
+        return shape;
+    }
+    let code = method_code(method);
+    var op = 1;
+    while op <= api.ops {
+        let r = vec.get(api.index, 2 * op);
+        let other = text_of(api, rec(api, r, 1), rec(api, r, 2));
+        if tpl_same_paths(other, template) {
+            if rec(api, r, 3) == code {
+                return 5;
+            }
+            if !tpl_same_names(other, template) {
+                return 6;
+            }
+        }
+        op = op + 1;
+    }
+    return 0;
+}
+
+// The rule tag of a code of `template_takes`; an empty text for 0 or a code it does not answer.
+pub fn template_rule(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "web.template.shape";
+    }
+    if code == 2 {
+        return "web.template.empty_name";
+    }
+    if code == 3 {
+        return "web.template.unbalanced";
+    }
+    if code == 4 {
+        return "web.template.two_params";
+    }
+    if code == 5 {
+        return "web.template.same_paths";
+    }
+    if code == 6 {
+        return "web.template.renamed";
+    }
+    return "";
+}
+
+// Which capture of `template` (taken by `template_takes`) the parameter `name` is: 0 for the first parameter, and so on, in the order
+// `std.route` fills its table; -1 if the template has no parameter so named.
+fn capture_index[&p, &n](template: &p [byte], name: &n [byte]) -> [] int {
+    var c = 0;
+    var at = 1;
+    while at < len(template) {
+        var end = at;
+        while end < len(template) && int_of(template[end]) != 47 {
+            end = end + 1;
+        }
+        let (kind, a, from, to) = tpl_segment(template, at, end);
+        if kind > 0 {
+            if bytes.equal(template[from..to], name) {
+                return c;
+            }
+            c = c + 1;
+        }
+        at = end + 1;
+    }
+    return 0 - 1;
+}

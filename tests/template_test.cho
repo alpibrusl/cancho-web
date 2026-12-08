@@ -1,0 +1,372 @@
+import std.buffer;
+import std.bytes;
+import std.http;
+import std.test;
+import schema;
+import web;
+
+// A path parameter that is part of a segment (`docs/design.md` section 19): what a template may be, each refusal with its tag; the
+// narrow route winning over the bare one whatever the order; the bare one taking `7:cancel` whole and its node judging it; the same under
+// a mount; the document writing the template as declared. Every expected answer is derived from the declarations, not from the output.
+
+// What `web.dispatch` does with `raw`: the whole answer it wrote, or `#` and the route id with `|a,b` for each of the first `nargs` slots.
+fn dispatched[&h, &a, &s, &r](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], nargs: int) -> [heap] buffer.Buffer {
+    let table = box_slice(heap, 80, 0);
+    let params = box_slice(heap, 2 * web.most_params(api) + 2, 0);
+    let args = box_slice(heap, web.most_args(api), 0);
+    let scratch = box_slice(heap, 64, byte_of(0));
+    var result = buffer.empty(heap, 64);
+    borrow mut table as &!tw in {
+        test.assert(http.parse(raw, contents(tw)) >= 0);
+        borrow mut params as &!pw in {
+            borrow mut args as &!aw in {
+                borrow mut scratch as &!cw in {
+                    let (answer, id) = web.dispatch(heap, api, sc, raw, contents(tw), contents(pw), contents(aw), contents(cw), buffer.empty(heap, 64), true);
+                    if id == web.answered() {
+                        borrow answer as &ab in {
+                            result = buffer.append(heap, result, buffer.bytes(ab));
+                        }
+                    } else if id == web.not_mine() {
+                        result = buffer.append(heap, result, "not mine");
+                    } else {
+                        result = buffer.push_nat(heap, buffer.append(heap, result, "#"), id);
+                        let seen = contents(aw);
+                        var k = 0;
+                        while k < nargs {
+                            result = buffer.push(heap, result, byte_of(124));
+                            result = buffer.push_nat(heap, result, seen[2 * k]);
+                            result = buffer.push(heap, result, byte_of(44));
+                            result = buffer.push_nat(heap, result, seen[2 * k + 1]);
+                            k = k + 1;
+                        }
+                    }
+                    buffer.drop(heap, answer);
+                }
+            }
+        }
+    }
+    unbox_slice(heap, scratch);
+    unbox_slice(heap, args);
+    unbox_slice(heap, params);
+    unbox_slice(heap, table);
+    return result;
+}
+
+fn is[&h, &a, &s, &r, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], nargs: int, want: &w [byte]) -> [heap] int {
+    let got = dispatched(heap, api, sc, raw, nargs);
+    borrow got as &g in {
+        test.assert(bytes.equal(buffer.bytes(g), want));
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+// The answer to `raw` begins with `head` and holds `piece`.
+fn answers[&h, &a, &s, &r, &d, &w](heap: &!h Heap, api: &a web.Api, sc: &s schema.Schema, raw: &r [byte], head: &d [byte], piece: &w [byte]) -> [heap] int {
+    let got = dispatched(heap, api, sc, raw, 0);
+    borrow got as &g in {
+        test.assert(bytes.starts_with(buffer.bytes(g), head));
+        test.assert(bytes.find(buffer.bytes(g), piece) >= 0);
+    }
+    buffer.drop(heap, got);
+    return 0;
+}
+
+fn takes[&a, &m, &t](api: &a web.Api, method: &m [byte], template: &t [byte], code: int) -> [] int {
+    test.assert_eq(web.template_takes(api, method, template), code);
+    return 0;
+}
+
+fn test_what_a_template_may_be_and_each_refusal_by_rule[&h](heap: &!h Heap) -> [heap] int {
+    let api = web.empty(heap);
+    borrow api as &a in {
+        // taken
+        takes(a, "GET", "/", 0);
+        takes(a, "GET", "/a", 0);
+        takes(a, "GET", "/a/:id", 0);
+        takes(a, "GET", "/a/{id}", 0);
+        takes(a, "POST", "/tasks/{id}:cancel", 0);
+        takes(a, "GET", "/v{n}/items", 0);
+        takes(a, "GET", "/files/{name}.json", 0);
+        takes(a, "GET", "/a/*rest", 0);
+        takes(a, "GET", "/a/{id}/b/{x}.c/:y", 0);
+        takes(a, "GET", "/a/x:y", 0);
+        // 1, not a template
+        takes(a, "GET", "", 1);
+        takes(a, "GET", "a", 1);
+        takes(a, "GET", "/a/", 1);
+        takes(a, "GET", "/a//b", 1);
+        takes(a, "GET", "/a/*r/b", 1);
+        // 2, an empty name
+        takes(a, "GET", "/a/{}", 2);
+        takes(a, "GET", "/a/:", 2);
+        takes(a, "GET", "/a/*", 2);
+        takes(a, "GET", "/a/x{}y", 2);
+        // 3, a brace without its partner, or one in a `:` or `*` name
+        takes(a, "GET", "/a/{x", 3);
+        takes(a, "GET", "/a/x}", 3);
+        takes(a, "GET", "/a/{x{y}", 3);
+        takes(a, "GET", "/a/{x}}", 3);
+        takes(a, "GET", "/a/}x{", 3);
+        takes(a, "GET", "/a/:x{y}", 3);
+        takes(a, "GET", "/a/*x}", 3);
+        takes(a, "GET", "/{x/b", 3);
+        // 4, two parameters in one segment
+        takes(a, "GET", "/a/{x}-{y}", 4);
+        takes(a, "GET", "/a/{x}{y}", 4);
+        test.assert(bytes.equal(web.template_rule(0), ""));
+        test.assert(bytes.equal(web.template_rule(1), "web.template.shape"));
+        test.assert(bytes.equal(web.template_rule(2), "web.template.empty_name"));
+        test.assert(bytes.equal(web.template_rule(3), "web.template.unbalanced"));
+        test.assert(bytes.equal(web.template_rule(4), "web.template.two_params"));
+        test.assert(bytes.equal(web.template_rule(5), "web.template.same_paths"));
+        test.assert(bytes.equal(web.template_rule(6), "web.template.renamed"));
+        test.assert(bytes.equal(web.template_rule(7), ""));
+    }
+    web.drop(heap, api);
+    return 0;
+}
+
+fn test_two_templates_that_fit_the_same_paths_are_refused[&h](heap: &!h Heap) -> [heap] int {
+    var api = web.empty(heap);
+    let (a1, one) = web.operation(heap, api, "GET", "/tasks/{id}", "getTask");
+    let (a2, two) = web.operation(heap, a1, "GET", "/", "root");
+    let (a3, three) = web.operation(heap, a2, "GET", "/health", "health");
+    let (a4, four) = web.operation(heap, a3, "GET", "/files/*rest", "file");
+    let (a5, five) = web.operation(heap, a4, "POST", "/tasks/{id}:cancel", "cancelTask");
+    api = a5;
+    test.assert_eq(five, 5);
+    borrow api as &a in {
+        // the same method: one never reached, whatever the names and the spelling
+        takes(a, "GET", "/tasks/:id", 5);
+        takes(a, "GET", "/tasks/{key}", 5);
+        takes(a, "GET", "/", 5);
+        takes(a, "GET", "/health", 5);
+        takes(a, "GET", "/files/*other", 5);
+        takes(a, "POST", "/tasks/{key}:cancel", 5);
+        // another method: the same paths are taken only with the parameters named alike, so the document has one path
+        takes(a, "DELETE", "/tasks/:id", 0);
+        takes(a, "DELETE", "/tasks/{id}", 0);
+        takes(a, "DELETE", "/tasks/{key}", 6);
+        takes(a, "DELETE", "/files/*other", 6);
+        takes(a, "GET", "/tasks/{key}:cancel", 6);
+        // narrower or wider paths are other paths: rule 2 of `std.route` decides between them
+        takes(a, "GET", "/tasks/{id}:cancel", 0);
+        takes(a, "GET", "/tasks/v{id}", 0);
+        takes(a, "GET", "/tasks/{id}.json", 0);
+        takes(a, "POST", "/tasks/{id}:cance", 0);
+        takes(a, "POST", "/tasks/{id}x:cancel", 0);
+        takes(a, "GET", "/tasks/{id}/x", 0);
+        takes(a, "GET", "/tasks", 0);
+        takes(a, "GET", "/tasks/*rest", 0);
+        takes(a, "GET", "/files/:name", 0);
+        takes(a, "GET", "/healthz", 0);
+        takes(a, "GET", "/:x", 0);
+        // a method the layer does not route is not refused here: `operation` answers -1 for it
+        takes(a, "HEAD", "/a", 0);
+    }
+    let (a6, refused) = web.operation(heap, api, "HEAD", "/tasks/{id}", "headTask");
+    test.assert_eq(refused, 0 - 1);
+    web.drop(heap, a6);
+    return 0;
+}
+
+// /tasks/{id}           GET (id 1..99)
+// /tasks/{id}:cancel    POST (id 1..99), declared after the bare one
+// /files/{name}.json    GET (name 1..16 bytes)
+// /v{n}/items           GET (n 1..9)
+fn task_api[&h](heap: &!h Heap) -> [heap] (web.Api, schema.Schema) {
+    var s = schema.empty(heap);
+    let (s1, id) = schema.new_int(heap, s, 1, 99);
+    let (s2, name) = schema.new_string(heap, s1, 1, 16);
+    let (s3, n) = schema.new_int(heap, s2, 1, 9);
+    s = s3;
+    var api = web.empty(heap);
+    let (a1, get) = web.operation(heap, api, "GET", "/tasks/{id}", "getTask");
+    api = web.path_param(heap, a1, get, "id", id);
+    let (a2, cancel) = web.operation(heap, api, "POST", "/tasks/{id}:cancel", "cancelTask");
+    api = web.path_param(heap, a2, cancel, "id", id);
+    let (a3, file) = web.operation(heap, api, "GET", "/files/{name}.json", "getFile");
+    api = web.path_param(heap, a3, file, "name", name);
+    let (a4, items) = web.operation(heap, api, "GET", "/v{n}/items", "listItems");
+    api = web.path_param(heap, a4, items, "n", n);
+    test.assert_eq(items, 4);
+    return (api, s);
+}
+
+fn test_a_parameter_beside_literal_text_is_routed_and_judged[&h](heap: &!h Heap) -> [heap] int {
+    let (api, s) = task_api(heap);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            // the narrow route, declared second, wins; its value is what lies before the suffix
+            is(heap, ar, sr, "POST /tasks/7:cancel HTTP/1.0\r\n\r\n", 1, "#2|7,1");
+            is(heap, ar, sr, "GET /tasks/7 HTTP/1.0\r\n\r\n", 1, "#1|7,1");
+            // the narrow route claims the path: GET, which only the bare route has, is a 405 that lists the narrow route's methods
+            answers(heap, ar, sr, "GET /tasks/7:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: POST, OPTIONS\r\n");
+            // the suffix sent escaped is not the suffix: the bare route, whose value is judged decoded (`7:cancel`)
+            answers(heap, ar, sr, "GET /tasks/7%3Acancel HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/id\",\"code\":\"type\"");
+            answers(heap, ar, sr, "POST /tasks/7%3Acancel HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            // the narrow route's value is judged by its node as any other
+            answers(heap, ar, sr, "POST /tasks/100:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/id\",\"code\":\"maximum\"");
+            answers(heap, ar, sr, "POST /tasks/7 HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            // the 204 lists what is routed for the path: the narrow route's methods
+            is(heap, ar, sr, "OPTIONS /tasks/7:cancel HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nAllow: POST, OPTIONS\r\n\r\n");
+            is(heap, ar, sr, "OPTIONS /tasks/7 HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nAllow: GET, OPTIONS\r\n\r\n");
+            // a suffix no narrow route has: the bare route takes the value whole, and its node refuses it
+            answers(heap, ar, sr, "GET /tasks/7:other HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/id\",\"code\":\"type\"");
+            // an empty value is no route; a value never holds a `/`
+            answers(heap, ar, sr, "POST /tasks/:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            answers(heap, ar, sr, "POST /tasks/7/x:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 404 ", "no such route");
+            // a suffix: a text value is its start and end in the request
+            is(heap, ar, sr, "GET /files/report.json HTTP/1.0\r\n\r\n", 1, "#3|11,17");
+            is(heap, ar, sr, "GET /files/a.json.json HTTP/1.0\r\n\r\n", 1, "#3|11,17");
+            answers(heap, ar, sr, "GET /files/.json HTTP/1.0\r\n\r\n", "HTTP/1.1 404 ", "no such route");
+            answers(heap, ar, sr, "GET /files/report.jsn HTTP/1.0\r\n\r\n", "HTTP/1.1 404 ", "no such route");
+            // a prefix, in a first segment
+            is(heap, ar, sr, "GET /v3/items HTTP/1.0\r\n\r\n", 1, "#4|3,1");
+            answers(heap, ar, sr, "GET /v0/items HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/n\",\"code\":\"minimum\"");
+            answers(heap, ar, sr, "GET /w3/items HTTP/1.0\r\n\r\n", "HTTP/1.1 404 ", "no such route");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// `/tasks/{id}` alone: no narrow route claims `/tasks/7:cancel`, so the bare one takes `7:cancel` as its `id`, and the node judges it.
+fn test_a_bare_parameter_alone_takes_the_whole_segment[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, id) = schema.new_int(heap, s, 1, 99);
+    let (s2, word) = schema.new_string(heap, s1, 1, 16);
+    s = s2;
+    var api = web.empty(heap);
+    let (a1, get) = web.operation(heap, api, "GET", "/tasks/{id}", "getTask");
+    api = web.path_param(heap, a1, get, "id", id);
+    let (a2, note) = web.operation(heap, api, "GET", "/notes/:key", "getNote");
+    api = web.path_param(heap, a2, note, "key", word);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            answers(heap, ar, sr, "GET /tasks/7:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/id\",\"code\":\"type\"");
+            answers(heap, ar, sr, "POST /tasks/7:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            is(heap, ar, sr, "GET /tasks/7 HTTP/1.0\r\n\r\n", 1, "#1|7,1");
+            // a text node takes it: the value is `a:b`, its start and end in the request
+            is(heap, ar, sr, "GET /notes/a:b HTTP/1.0\r\n\r\n", 1, "#2|11,14");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// A literal segment beside a parameter one at the same place (`std.route` rule 2): the literal template wins whatever the order the operations
+// were declared in, a method only the parameter's template has is a 405 there, and `Allow` lists the methods of the template the path matches.
+fn test_a_literal_segment_wins_over_a_parameter_whatever_the_order[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, id) = schema.new_int(heap, s, 1, 99);
+    let (s2, word) = schema.new_string(heap, s1, 1, 16);
+    s = s2;
+    var api = web.empty(heap);
+    let (a1, get_item) = web.operation(heap, api, "GET", "/lists/{list}/items/{item}", "getItem");
+    api = web.path_param(heap, a1, get_item, "list", word);
+    api = web.path_param(heap, api, get_item, "item", id);
+    let (a2, put_item) = web.operation(heap, api, "PUT", "/lists/{list}/items/{item}", "putItem");
+    api = web.path_param(heap, a2, put_item, "list", word);
+    api = web.path_param(heap, api, put_item, "item", id);
+    let (a3, latest) = web.operation(heap, api, "GET", "/lists/{list}/items/latest", "latestItem");
+    api = web.path_param(heap, a3, latest, "list", word);
+    let (a4, get_one) = web.operation(heap, api, "GET", "/items/{id}", "getOne");
+    api = web.path_param(heap, a4, get_one, "id", id);
+    let (a5, delete_one) = web.operation(heap, api, "DELETE", "/items/{id}", "deleteOne");
+    api = web.path_param(heap, a5, delete_one, "id", id);
+    let (a6, newest) = web.operation(heap, api, "GET", "/items/latest", "newestItem");
+    api = a6;
+    test.assert_eq(newest, 6);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            // the literal template, declared last, is the one routed to: not the parameter's, whose node would refuse `latest`
+            is(heap, ar, sr, "GET /lists/a/items/latest HTTP/1.0\r\n\r\n", 1, "#3|11,12");
+            is(heap, ar, sr, "GET /lists/a/items/7 HTTP/1.0\r\n\r\n", 2, "#1|11,12|7,1");
+            is(heap, ar, sr, "PUT /lists/a/items/7 HTTP/1.0\r\n\r\n", 2, "#2|11,12|7,1");
+            // a method only the parameter's template has: a 405 whose `Allow` is the literal template's
+            answers(heap, ar, sr, "PUT /lists/a/items/latest HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            answers(heap, ar, sr, "POST /lists/a/items/7 HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, PUT, OPTIONS\r\n");
+            is(heap, ar, sr, "OPTIONS /lists/a/items/latest HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nAllow: GET, OPTIONS\r\n\r\n");
+            // a static template the same: `DELETE /items/latest` is not `deleteOne` with `id` `latest`
+            is(heap, ar, sr, "GET /items/latest HTTP/1.0\r\n\r\n", 0, "#6");
+            answers(heap, ar, sr, "DELETE /items/latest HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: GET, OPTIONS\r\n");
+            is(heap, ar, sr, "DELETE /items/7 HTTP/1.0\r\n\r\n", 1, "#5|7,1");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+// The same API mounted at `/api`: the template is matched against the rest of the path, and a text value is still where it is in the request.
+fn test_a_parameter_beside_literal_text_under_a_mount[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = task_api(heap);
+    let api = web.mount(heap, a, "/api");
+    borrow api as &ar in {
+        borrow s as &sr in {
+            is(heap, ar, sr, "POST /api/tasks/7:cancel HTTP/1.0\r\n\r\n", 1, "#2|7,1");
+            is(heap, ar, sr, "GET /api/files/a.b.json HTTP/1.0\r\n\r\n", 1, "#3|15,18");
+            is(heap, ar, sr, "GET /api/v3/items HTTP/1.0\r\n\r\n", 1, "#4|3,1");
+            answers(heap, ar, sr, "GET /api/tasks/7:cancel HTTP/1.0\r\n\r\n", "HTTP/1.1 405 ", "\r\nAllow: POST, OPTIONS\r\n");
+            answers(heap, ar, sr, "GET /api/tasks/7%3Acancel HTTP/1.0\r\n\r\n", "HTTP/1.1 422 ", "\"pointer\":\"/path/id\",\"code\":\"type\"");
+            is(heap, ar, sr, "POST /tasks/7:cancel HTTP/1.0\r\n\r\n", 0, "not mine");
+            is(heap, ar, sr, "POST /api/tasks/7:cancel/ HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 404 Not Found\r\nContent-Type: application/problem+json\r\nContent-Length: 80\r\nConnection: keep-alive\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such route\"}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
+
+fn count[&t, &n](text: &t [byte], needle: &n [byte]) -> [] int {
+    var c = 0;
+    var at = 0;
+    while at <= len(text) {
+        let i = bytes.find(text[at..len(text)], needle);
+        if i < 0 {
+            return c;
+        }
+        c = c + 1;
+        at = at + i + 1;
+    }
+    return c;
+}
+
+// The document writes a template as declared (`{id}:cancel` is an OpenAPI 3.1 path template), `:id` as `{id}`, and two spellings of one
+// path as one path.
+fn test_the_document_writes_the_template_as_declared[&h](heap: &!h Heap) -> [heap] int {
+    let (a, s) = task_api(heap);
+    let (a1, del) = web.operation(heap, a, "DELETE", "/tasks/:id", "deleteTask");
+    let (a2, put) = web.operation(heap, a1, "PUT", "/files/{name}.json", "putFile");
+    let api = a2;
+    test.assert_eq(put, 6);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            let doc = web.openapi(heap, ar, sr, "Tasks", "1.0.0");
+            borrow doc as &db in {
+                let d = buffer.bytes(db);
+                test.assert_eq(count(d, "\"/tasks/{id}\":{"), 1);
+                test.assert_eq(count(d, "\"/tasks/{id}:cancel\":{"), 1);
+                test.assert_eq(count(d, "\"/files/{name}.json\":{"), 1);
+                test.assert_eq(count(d, "\"/v{n}/items\":{"), 1);
+                test.assert_eq(count(d, ":id"), 0);
+                // the bare path has its GET and the DELETE declared as `:id`; the file path its GET and PUT
+                test.assert_eq(count(d, "\"operationId\":\"deleteTask\""), 1);
+                test.assert(bytes.find(d, "\"/tasks/{id}\":{") < bytes.find(d, "\"operationId\":\"deleteTask\""));
+                test.assert(bytes.find(d, "\"operationId\":\"deleteTask\"") < bytes.find(d, "\"/tasks/{id}:cancel\":{"));
+                test.assert(bytes.find(d, "\"operationId\":\"putFile\"") < bytes.find(d, "\"/v{n}/items\":{"));
+                // one `id` path parameter for each of the two task paths, one `name` for the file path
+                test.assert_eq(count(d, "{\"name\":\"id\",\"in\":\"path\""), 2);
+                test.assert_eq(count(d, "{\"name\":\"name\",\"in\":\"path\""), 1);
+            }
+            buffer.drop(heap, doc);
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s);
+    return 0;
+}
