@@ -136,7 +136,7 @@ class InTheDeclaredShape(unittest.TestCase):
         self.assertEqual((status, r.getheader("Content-Type")), (404, JSON))
         self.assertEqual(json.loads(body), {"error": {"status": 404, "message": "no such route", "details": []}})
         status, r, body = call(FORMED, "DELETE", "/notes/5")
-        self.assertEqual((status, r.getheader("Allow")), (405, "PUT"))
+        self.assertEqual((status, r.getheader("Allow")), (405, "PUT, OPTIONS"))
         self.assertEqual(json.loads(body), {"error": {"status": 405, "message": "method not allowed", "details": []}})
 
     def test_a_good_body_reaches_the_handler(self):

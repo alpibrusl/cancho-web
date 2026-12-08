@@ -172,7 +172,7 @@ fn put_rec[&h](heap: &!h Heap, v: vec.Vec[int], a: int, b: int, c: int, d: int, 
     return vec.push(heap, r, i);
 }
 
-// GET 0, POST 1, PUT 2, PATCH 3, DELETE 4; -1 for anything else.
+// GET 0, POST 1, PUT 2, PATCH 3, DELETE 4, OPTIONS 5 (`docs/design.md` §16); -1 for anything else.
 fn method_code[&m](method: &m [byte]) -> [] int {
     if bytes.equal(method, "GET") {
         return 0;
@@ -188,6 +188,9 @@ fn method_code[&m](method: &m [byte]) -> [] int {
     }
     if bytes.equal(method, "DELETE") {
         return 4;
+    }
+    if bytes.equal(method, "OPTIONS") {
+        return 5;
     }
     return 0 - 1;
 }
@@ -205,7 +208,10 @@ fn method_key(code: int) -> [] &static [byte] {
     if code == 3 {
         return "patch";
     }
-    return "delete";
+    if code == 4 {
+        return "delete";
+    }
+    return "options";
 }
 
 fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte], documented: int) -> [heap] (Api, int) {
@@ -229,7 +235,7 @@ fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &
 
 // A documented operation: routed, and written into the OpenAPI `paths`. Answers the
 // api and the route id (`-1` and nothing registered for a method other than GET,
-// POST, PUT, PATCH, DELETE). `pattern` is a `std.route` pattern (`/users/:id`); the
+// POST, PUT, PATCH, DELETE, OPTIONS). `pattern` is a `std.route` pattern (`/users/:id`); the
 // document writes it as `/users/{id}`.
 pub fn operation[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte]) -> [heap] (Api, int) {
     return declare(heap, a, method, pattern, operation_id, 1);
@@ -1499,7 +1505,8 @@ fn answer_parameters[&h, &e](heap: &!h Heap, out: buffer.Buffer, count: int, eb:
 //   * `id >= 1`: the route matched and every declared parameter is valid; `args` holds them
 //     (`slot`, `int_arg`, `present`, ...). `out` is untouched.
 //   * `answered()`: `out` holds the whole answer, ready to send -- the 404 for no such path, the 405 with
-//     `Allow`, or the 422 listing what was wrong. The handler does not run.
+//     `Allow`, the 204 with `Allow` for an `OPTIONS` to a path that did not declare it (§16), or the 422 listing what was wrong.
+//     The handler does not run.
 //   * `not_mine()`, only for an API that is `mount`ed: the path is not under its prefix. `out` is untouched; the request is the
 //     application's. Under the prefix, the rest of the path is what is routed (§14).
 //
@@ -1519,12 +1526,18 @@ pub fn dispatch[&h, &a, &s, &q, &t, &p, &g, &x](heap: &!h Heap, api: &a Api, sc:
         return (answer_refusal(heap, api, 0 - 1, out, 404, "Not Found", "no such route", keep, ""), answered());
     }
     if id == 0 - 2 {
+        // The methods of the path, and `OPTIONS`, which the layer answers for a path that did not declare it (§16).
         var extra = buffer.append(heap, buffer.empty(heap, 48), "Allow: ");
         extra = route.allowed(heap, api.router, routed, params, extra);
+        if route.find(api.router, "OPTIONS", routed, params) < 0 {
+            extra = buffer.append(heap, extra, ", OPTIONS");
+        }
         extra = buffer.append(heap, extra, "\r\n");
         var answer = out;
         borrow extra as &eb in {
-            if form_of(api, 0 - 1) >= 0 {
+            if bytes.equal(http.method(request, table), "OPTIONS") {
+                answer = http.respond_no_content(heap, answer, 204, keep, buffer.bytes(eb));
+            } else if form_of(api, 0 - 1) >= 0 {
                 answer = answer_refusal(heap, api, 0 - 1, answer, 405, "Method Not Allowed", "method not allowed", keep, buffer.bytes(eb));
             } else {
                 let refusal = "{\"error\":\"method not allowed\"}";

@@ -671,7 +671,7 @@ class Paths(unittest.TestCase):
         self.assertEqual(request(c, "GET", "/users/1/extra")[0], 404)
         status, resp, _ = call(c, "PUT", "/users")
         self.assertEqual(status, 405)
-        self.assertEqual(resp.getheader("Allow"), "GET, POST")
+        self.assertEqual(resp.getheader("Allow"), "GET, POST, OPTIONS")
 
     def test_health(self):
         self.assertEqual(request(conn(), "GET", "/health")[2], {"ok": True})

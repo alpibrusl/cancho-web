@@ -1044,3 +1044,113 @@ contract test's job.
 * **Not done:** `examples/users`, `users_pg` and `users_threads` still judge their bodies by hand (the same bytes); moving them is a
   change to the benchmarked service and was left out of this slice.
 
+
+## 16. `OPTIONS` answered from the declaration
+
+Status: **built** (designed first; §16.5 says what was built and shown).
+
+### 16.1 What is asked for
+
+A client may ask a resource which methods it has (`OPTIONS /items`), and a browser asks it before a cross-origin request that is not
+"simple" (a CORS preflight). Today **[read, `src/web.cho`]** `dispatch` answers `OPTIONS` to a declared path as any method the path does
+not declare: a 405 with `Allow`, which says the methods but refuses the question. And an application cannot answer it itself, through
+the layer: `operation` takes only `GET`, `POST`, `PUT`, `PATCH` and `DELETE` (`method_code`), so `OPTIONS` cannot be declared.
+
+### 16.2 The design
+
+* **An `OPTIONS` request to a path the API has, under a method it has not declared `OPTIONS` for, is answered by `dispatch`:**
+  `204 No Content` with `Allow: <the methods declared for the path>, OPTIONS`, no body, and `answered()`. The methods are
+  `route.allowed`'s, in the order they were declared, as the 405's are.
+* **The 405's `Allow` lists `OPTIONS` too** (`Allow: GET, OPTIONS`): `Allow` is the set of methods the resource supports (RFC 9110
+  §10.2.1), and the layer now answers `OPTIONS` on every path it routes. This is the one change to an existing answer.
+* **`OPTIONS` can be declared.** `operation(heap, api, "OPTIONS", "/items", "itemsOptions")` registers it as any other method (and
+  `internal` too); the document writes it under the key `options`. `dispatch` then routes an `OPTIONS /items` to that operation like any
+  other: its parameters are judged and the handler answers it. The 204 of the layer is only for a path without one; `Allow` is not
+  given `OPTIONS` twice.
+* **No route is still a 404,** whatever the method: `OPTIONS /nope` is the 404 of §9.10, and `OPTIONS *` (the asterisk form, a question
+  about the server and not a resource) has no route and is a 404 for an API at the root, and `not_mine()` for one that is mounted: the
+  server is the application's.
+* **Under `mount` (§14) it is the same under the prefix:** `OPTIONS /api/items` is the 204 with the methods of `/items`;
+  `OPTIONS /items` and `OPTIONS /api` are `not_mine()`.
+* **`HEAD` is not added to `Allow`**, because the layer does not answer it **[read, `src/web.cho`, `cancho/std/route.cho`,
+  `cancho/packages/http-server/server.cho`: no line handles `HEAD`]**: a `HEAD` to a `GET` route is a 405 today, as any other method
+  that is not declared, and it stays one. `Allow` lists what a request with that method would get an answer to.
+* **Why 204 and not 200.** RFC 9110 §9.3.7 asks a successful answer to `OPTIONS` to send the header fields that describe the
+  resource's options (`Allow` is its example) and defines no content for it; a 200 without content must then carry
+  `Content-Length: 0`, while 204 is the status that says "success, no content" and carries no `Content-Length` (§8.6, §15.3.5).
+  *The RFC is quoted from memory: this session's network did not reach `rfc-editor.org` (the proxy refused it).* The frameworks
+  differ, **[read, from the packages on PyPI]**: Flask 3.1 answers its automatic `OPTIONS` with a 200 and an empty body
+  (`make_default_options_response`, Werkzeug's `default_status` 200) and Django 6.1 with a 200, `Content-Length: 0` and `Allow`
+  (`View.options`); Starlette 1.7 (FastAPI) has none (a method its route does not have is a 405, `routing.py`) unless its CORS
+  middleware is installed, which answers a preflight with a 200 and the body `OK` (`middleware/cors.py`). A preflight is accepted with
+  any 2xx (the Fetch standard's "ok status", from memory), so the status does not stand in an application's way. *Choice:* the 204,
+  because it carries nothing a client could take for content and `http.respond_no_content` is the writer the standard library already
+  has for exactly this answer.
+* **`guard` is not reached.** The 204 is written by `dispatch`, before `guard` (§11.4), so it needs no credentials, as the 405 did not:
+  what it says (the methods of a path) is what the published document says. A CORS preflight carries no credentials either.
+* **CORS stays the application's** (§11.5: a policy per deployment). The layer writes no `Access-Control-*` header, on the 204 or
+  anywhere. An application that serves browsers from another origin declares `OPTIONS` for the paths it opens to them and answers
+  the preflight itself, with the headers of its policy (`examples/mounted` does, for `/items`); its other answers are its own, written
+  with whatever headers it chooses. What it cannot do is add a header to an answer the layer writes (a 404, 405 or 422), so a browser
+  hides those from a script of another origin: §16.4.
+* **The document.** An implicit `OPTIONS` is not an operation and is not written: the document lists what was declared, and the 204 is
+  a property of the layer, as the 404 and 405 are, which are not written either. Schemathesis (4.35.2, the version these tests ran
+  with) treats `HEAD` and `OPTIONS` as methods a framework answers by itself **[read, `schemathesis/specs/openapi/checks.py`,
+  `IMPLICIT_METHODS` and `allow_header_conformance`]**: it sends `OPTIONS` to each documented path in its coverage phase, skips it in
+  the check that wants a 405 for an undocumented method, and checks that the `Allow` of the answer lists every documented method of
+  the path and no undocumented one but `HEAD` and `OPTIONS`. An `OPTIONS` the application declares is an operation and is documented
+  as one (its responses are the application's to declare: `respond_empty(heap, api, op, 204, ...)`).
+
+### 16.3 Held to (fixed before the code)
+
+* **Nothing else changes:** the unit tests of §9 to §15 pass with one kind of expectation changed (the 405's `Allow`, now `GET, OPTIONS`); the
+  served documents of `users` and `users_pg` are the committed ones byte for byte (no `OPTIONS` is declared there); the end-to-end
+  suites pass with their 405 expectations changed the same way, and Schemathesis passes against every served document.
+* **Unit tests** in a test file of their own (`tests/web_test.cho` is near 2,000 lines): the 204 and its `Allow` for a path of one
+  method, of several, of a parameter; no body and no `Content-Length`; `keep` honoured; the 405's `Allow` with `OPTIONS`; `OPTIONS` to no
+  route a 404, to `*` a 404; an `OPTIONS` the application declared routed to it with its parameters judged (and a 422 for a bad one),
+  its path's 405 listing `OPTIONS` once; mounted: the 204 under the prefix, `not_mine()` outside it and for `*`; the document of a
+  declared `OPTIONS` (the key `options`) and of an API without one (no `options` key), derived by hand.
+* **On a socket:** `examples/mounted` declares `OPTIONS /items` and answers it with a CORS policy (`Access-Control-Allow-Origin: *`,
+  `Access-Control-Allow-Methods: GET`); `tests/mounted_e2e.py` checks the layer's 204 on `/health` and `/items/{id}` (under `/api` and at
+  the root), the application's on `/items` with its headers, no `Access-Control-*` header on the layer's answers, and Schemathesis
+  (which now sends `OPTIONS` and checks `Allow`).
+* **Mutants** of the new code, each caught by a unit test and listed in §16.5.
+
+### 16.4 Not in it
+
+`HEAD` (not answered, so not listed); `OPTIONS *` answered by the layer; `Max-Forwards`; a body describing the options; a CORS policy, or a
+hook to add headers to the answers the layer writes (its refusals): an application that needs `Access-Control-Allow-Origin` on a 404 or a
+422 of the layer has no way to add it today, and that hook is the next step if an application asks for it.
+
+### 16.5 As built, and what was shown
+
+* In `src/web.cho`: `method_code` takes `OPTIONS` (5) and `method_key` writes it as `options`; `dispatch`, for a path the API has under
+  other methods, builds `Allow` from `route.allowed` and adds `, OPTIONS` unless `route.find` finds a declared `OPTIONS` for the path, then
+  answers an `OPTIONS` with `http.respond_no_content(204)` and any other method with the 405 as before. Nothing else changed: no new
+  function, no new record.
+* **Unit tests, seven, in `tests/options_test.cho`** (whole answers, head included, derived by hand):
+  `test_options_to_a_declared_path_is_the_layers_204_with_allow` (one method, two, a path parameter, `Connection: close`, a query and a
+  path value that would be refused, not judged; `options` in lower case a 405), `test_the_405_lists_options_and_not_head` (`HEAD` a 405,
+  a declared `OPTIONS` listed once), `test_options_to_no_route_is_the_404` (`/nope`, `*`, `/`, a longer path),
+  `test_an_options_the_application_declared_is_routed_to_it` (its id, its query parameter in the slot, its 422),
+  `test_an_error_form_does_not_shape_the_204` (and the 405 in the form lists `OPTIONS`), `test_options_under_a_mount` (`/api/...` the
+  204 and the routed `OPTIONS`; `/items`, `/api` and `*` `not_mine`) and `test_a_declared_options_is_documented_and_the_layers_is_not`
+  (the document without and with a declared `OPTIONS`; `HEAD` and `options` not declarable). In `tests/web_test.cho` the three 405s
+  expected `Allow: GET` and expect `Allow: GET, OPTIONS`; nothing else in its 40 tests changed. CI runs the new file.
+* **On a socket:** `examples/mounted` declares `OPTIONS /items` (documented with its 204 and its `Access-Control-Allow-Origin` header)
+  and answers it with `Allow`, `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Methods: GET`. `tests/mounted_e2e.py`, 10 tests
+  (three new): the layer's 204 on `/health`, `/items/3` and `/items/abc` with exactly `Allow` and `Connection` as headers, under `/api` and
+  at the root; the application's on `/items` with its CORS headers, and `options` documented for `/items` alone; `OPTIONS /api/nope` the
+  404, `OPTIONS /items`, `/api` and `*` the application's; `HEAD` a 405 with `Allow: GET, OPTIONS`. Schemathesis 509 cases, none failing.
+  **Schemathesis checks the 204's `Allow`:** with `, PUT` added to it (a mutant, built into `examples/mounted`), it reports `ST205 Allow
+  header mismatch ... Undocumented methods advertised: PUT` for `OPTIONS /health` and `OPTIONS /items/{id}`.
+* **Nothing else changed:** `tests/e2e.py` (35 tests, Schemathesis included), the same with `USERS_PG=1` blocking and with a pool of 2
+  against a throwaway PostgreSQL 16, `tests/guarded_e2e.py` (9) and `tests/formed_e2e.py` (11; Schemathesis 554 and 530 cases) pass, with
+  their 405's `Allow` expectation given `OPTIONS` (`GET, POST, OPTIONS` for `/users`, `PUT, OPTIONS` for `/notes/{id}`); the served
+  documents of `users` and `users_pg` are the committed ones; the six authority reports are unchanged.
+* **Mutants, 10, each caught by a unit test** (a script outside the repository runs `cancho test` on both test files for each): `OPTIONS`
+  not answered, any method of a known path answered with the 204, `OPTIONS` not added to `Allow`, `OPTIONS` added where it was declared
+  (listed twice), `OPTIONS` not declarable, a declared `OPTIONS` documented as `delete`, the 204 keeping a connection `keep` closes, an
+  error form taking the `OPTIONS` answer, the 204 without `Allow`, and `OPTIONS` matched in another case.
+* **What it costs** was not measured: a 405 now makes one more `route.find`, and an `OPTIONS` is answered on the 405's path.
