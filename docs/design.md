@@ -1,7 +1,7 @@
 # cancho-web: a FastAPI-shaped layer for cancho
 
 > **Status: design, one real example built (§7), its declaration half extracted (§8), and parameters validated by
-> construction built (§9, 2026-10-08)**: the module `web` (`src/web.cho`, `src/openapi.cho` for the document and `src/refusals.cho` for error forms and bodies) writes the router and the OpenAPI document from one declaration, and
+> construction built (§9, 2026-10-08)**: the module `web` (`src/web.cho`, `src/openapi.cho` for the document, `src/refusals.cho` for error forms and bodies and `src/templates.cho` for path templates, §19) writes the router and the OpenAPI document from one declaration, and
 > `web.dispatch` judges a request's declared parameters before the handler runs. Middleware is not built; the first section
 > says what this does *not* try to be.
 
@@ -1356,3 +1356,136 @@ echoes the `Origin`); the writers without an `Api` (above); describing the lines
   one; the mutant that left it out survived, because no `extra` the layer passes lacks one, and the branch was removed.
 * **What it costs** was not measured: an answer the layer writes scans the records once more for the lines and copies them; a request
   that goes through is unchanged.
+
+## 19. A path parameter that is part of a segment
+
+Status: **built** (designed first; §19.5 says what was built and shown), on the compiler CI pins (cancho `dee12353`, §19.6).
+
+### 19.1 What is asked for
+
+Two path shapes that OpenAPI 3.1 writes and this layer could not declare: the custom-method style, `POST /tasks/{id}:cancel` (a verb
+on one resource, after a `:`), and a parameter with a suffix or a prefix, `GET /files/{name}.json`, `GET /v{n}/items`. A template's
+parameter there is part of a segment, not the whole of it.
+
+### 19.2 What there was **[read]**
+
+* **The layer does not match paths itself** (`src/web.cho`): `operation` hands the pattern to `std.route.add`, `find` is `route.find`,
+  `dispatch` reads the parameters from `route.find`'s table, and the 405's and the 204's `Allow` come from `route.allowed` (§16). Mounting
+  (§14) strips the prefix and routes the rest the same way.
+* **`std.route` at the compiler pinned before this section** (cancho `cb0d734b`, `std/route.cho`, `docs/http.md` §5) has `:name`, a whole non-empty segment,
+  and `*name`, the rest. The `:` that starts a parameter cannot also end one, so `/tasks/:id:cancel` is one parameter named `id:cancel`.
+  Of the parameterised routes that fit, the one added first wins; a path is matched as sent (`%3A` is not `:`), and a parameter is a raw
+  range that `dispatch` decodes before its node judges it (§9).
+* **At declaration** `route.add` traps on a malformed pattern and on a second static route with the same method and path; two
+  parameterised patterns that fit the same paths (`/a/:x` and `/a/:y`) are both taken, the second never reached. The document turned
+  every `:` and `*` into `{` wherever it stood, and grouped operations into one path by the pattern's text.
+* **So the layer needed the router to change.** Matching here would be a second router beside `std.route`, and the 405, the 204 and
+  `dispatch`'s parameter table would have to follow it. *Choice:* the change is in `std.route` (cancho, `docs/http.md` §5.2, commit
+  `dee12353`), and this layer declares, checks and documents.
+
+### 19.3 The design
+
+* **A template** is `std.route`'s pattern: a segment is a literal, `:name`, `*name` (last only), or `prefix{name}suffix` with either
+  part possibly empty (`{id}` alone is `:id`). **One parameter a segment**: `{a}-{b}` could split `x-y-z` two ways, and no rule here would
+  pick one, so it is refused (below).
+* **Matching** (`std.route` §5.2): a segment fits `prefix{name}suffix` when it starts with the prefix, ends with the suffix and has at
+  least one byte between them; that is the value, which never holds a `/`.
+* **Precedence** (`std.route` rule 2): **the most specific template that fits a path claims it, under every method, whatever the order
+  the operations were declared in.** Templates are compared segment by segment from the left, and the first segment whose kinds differ
+  decides: a literal, then literal text beside a parameter, then a bare parameter, then a rest. With `GET /tasks/{id}` and `POST
+  /tasks/{id}:cancel`, `POST /tasks/7:cancel` is the cancel operation and `GET /tasks/7:cancel` a 405 whose `Allow` is `POST, OPTIONS`
+  (an `OPTIONS` the same in a 204); with `GET|PUT /lists/{list}/items/{item}` declared before `GET /lists/{list}/items/latest`, `GET
+  /lists/a/items/latest` is the second, and `PUT` there a 405 whose `Allow` is `GET, OPTIONS`; a static template the same (`POST
+  /items/latest` beside `GET /items/{id}`). `/tasks/{id}` alone, with nothing to claim the path from it, takes `7:cancel` as its `id`,
+  which its node then judges (an integer node refuses it: `type`). *Why a claim:* the document writes each template as its own path, so
+  a method it lacks is that path's 405, and `Allow` lists the methods of the template the path matches. Two findings led here. A first
+  version only preferred the narrow route among those with the request's method: `GET /items/2:archive` went to `GET /items/{id}`, and
+  `OPTIONS` answered `Allow: GET, POST, OPTIONS`, which Schemathesis refused from the document (ST205, "undocumented methods
+  advertised: GET"). A second claimed the path only for literal text beside a parameter and left every other overlap to the order of
+  declaration: with `GET|POST /shelves/{s}/books/{isbn}` declared before `GET /shelves/{s}/books/recent`, `GET
+  /shelves/x/books/recent` reached the first with `isbn` `recent` (a 422) and the 405 there said `Allow: GET, POST` (ST205 again). An OpenAPI
+  document gives its operations no order, so a layer that is its document cannot rest a rule on one. *Read:* OpenAPI 3.1 matches
+  concrete paths before templated ones; it says nothing about two templated ones, which `std.route` decides as above.
+* **Encoding** is `std.route`'s: the prefix and suffix are matched as sent, so `/tasks/7%3Acancel` is not the cancel operation; it is
+  `/tasks/{id}`, whose value is judged decoded (`7:cancel`), as every path value is (§9).
+* **Refused at declaration, each with a rule tag.** `template_takes(api, method, template)` answers 0 or a code, `template_rule(code)`
+  its tag, and `operation` and `internal` trap on a code that is not 0, at start-up, as `always_headers` does (§18):
+  * **`web.template.shape` (1):** no leading `/`, a `/` at the end, an empty segment, a `*name` that is not last (what `route.add`
+    traps on);
+  * **`web.template.empty_name` (2):** `{}`, `:` or `*` with no name;
+  * **`web.template.unbalanced` (3):** a `{` without its `}`, a `}` without its `{`, a brace inside a brace, or a brace in a `:name` or
+    `*name` (the document would write `{a{b}}`);
+  * **`web.template.two_params` (4):** two parameters in one segment;
+  * **`web.template.same_paths` (5):** an operation of the same method whose template fits exactly the same paths: the same segments,
+    literals equal, parameters with the same prefix and suffix whatever their names (`:id`, `{id}` and `{key}` are one), a rest with a
+    rest. The second could never be reached. Narrower or overlapping templates (`/tasks/{id}` and `/tasks/{id}:cancel`, `/f/{x}.json`
+    and `/f/a{x}`) are other paths, which rule 2 orders;
+  * **`web.template.renamed` (6):** an operation of another method whose template fits exactly the same paths with its parameters
+    named otherwise (`GET /tasks/{id}`, `DELETE /tasks/{key}`): OpenAPI 3.1 calls two such paths identical, and the document would have
+    both.
+  A method the layer does not route is not refused here: `operation` answers -1 for it, as before.
+* **The document writes the template as declared**, `:name` and `*name` as `{name}` and nothing else changed: `/tasks/{id}:cancel` is
+  an OpenAPI 3.1 path template. Operations whose templates fit the same paths are one path (`GET /items/:id` and `DELETE /items/{id}`
+  are both under `/items/{id}`), which `renamed` makes the same thing as one written path.
+* **Mounting** is unchanged: the template is matched against the rest of the path after the prefix, and a text value is still its start
+  and end in the request.
+
+### 19.4 Held to (fixed before the code)
+
+* **Unit tests** in `tests/template_test.cho`: what `template_takes` takes and refuses, each code with its tag; the same paths refused
+  under one method and the renamed under another, overlapping ones taken; a parameter beside literal text routed and judged, the claim,
+  the 405 and the 204 under it, an escaped suffix, an empty value, a `/` in a value, a prefix in a first segment; the bare route alone
+  taking `7:cancel`; a literal segment declared after a parameter one, and a static template after a parameterised one, winning the path
+  with its 405 and its `Allow`; the same under a mount; the document. Every unit test of §9 to §18 unchanged and passing.
+* **On a socket:** `examples/mounted` declares `POST /items/{id}:archive` and `POST /items/latest` after `GET /items/{id}`;
+  `tests/mounted_e2e.py` checks them under `/api` and at the root, and Schemathesis generates requests for them from the document.
+* **Mutants** of the new code, each caught by a unit test, listed in §19.5.
+
+### 19.5 As built, and what was shown
+
+* **In `src/templates.cho`** (a fourth file of the module, `scripts/publish.sh` joins it): `template_takes`, `template_rule`, the segment
+  reader they share, `tpl_same_paths` and `tpl_same_names`, and `capture_index`, moved from `src/web.cho` and taught `{name}`. In
+  `src/web.cho` (1,862 lines): `declare` asks `template_takes` and traps. In `src/openapi.cho`: `put_path_key` turns a `:` or `*` into
+  `{` only where a segment starts, and `same_path` is `tpl_same_paths`. `scripts/publish.sh` republished the store.
+* **Unit tests, seven, in `tests/template_test.cho`:** `test_what_a_template_may_be_and_each_refusal_by_rule` (10 taken, 5 shapes, 4 empty
+  names, 8 unbalanced, 2 with two parameters; each tag, and none for 0 and 7), `test_two_templates_that_fit_the_same_paths_are_refused`
+  (6 same paths, 3 renamed, 2 the same paths named alike under another method and 11 other paths taken, `HEAD` -1), `test_a_parameter_beside_literal_text_is_routed_and_judged`,
+  `test_a_bare_parameter_alone_takes_the_whole_segment`, `test_a_literal_segment_wins_over_a_parameter_whatever_the_order` (the
+  two-level shape above with other names, and a static template; it fails with the compiler of the narrow-only rule),
+  `test_a_parameter_beside_literal_text_under_a_mount` and
+  `test_the_document_writes_the_template_as_declared`. The 56 tests of the other four files pass unchanged; CI runs the new file.
+* **On a socket:** `tests/mounted_e2e.py`, 12 tests (two new), under `/api` and at the root: `POST /items/2:archive` 200 (and
+  `%32:archive`), `7:archive` 404, `0:archive` and `x:archive` 422; `GET /items/2:archive` 405 with `Allow: POST, OPTIONS`, and `OPTIONS`
+  a 204 with the same; `GET /items/2:other` and `GET /items/2%3Aarchive` 422 (`/path/id`, `type`); `POST /items/2%3Aarchive`,
+  `/items/:archive` and `/items/2:archived` 405 (they are `getItem`'s path), `/items/a/b:archive` 404; the document has
+  `/items/{id}:archive` with its `id` parameter and is valid OpenAPI 3.1. `POST /items/latest` 200, `GET /items/latest` 405 with `Allow:
+  POST, OPTIONS` (not `getItem` refusing `latest`), `OPTIONS` a 204 with the same, `GET /items/3` still 200 and `POST /items/3` 405.
+  **Schemathesis handles both:** it loads the document, generates `POST /api/items/2:archive`, `OPTIONS /api/items/2:archive` and the
+  same for `/api/items/latest`, and passes (543 cases in each of two runs, and 564 on `dee12353`; 6 operations). It is also what found that the first rule was
+  wrong (§19.3), and with the compiler of the narrow-only rule it fails again on `/items/latest` (ST205, `Allow: GET, POST, OPTIONS`,
+  "undocumented methods advertised: GET"; 554 cases, 1 failure), as does the new e2e test. `docs/authority-mounted.json` is unchanged.
+* **Nothing else changed** (with the compiler of §19.6): `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `pgen`'s
+  output, `tests/guarded_e2e.py` (10) and `tests/formed_e2e.py` (15; Schemathesis 688 and 622) pass, the six authority reports are
+  unchanged, the store is what `src/*.cho` publishes, `benches/check.sh` agrees, and the site's checks pass.
+* **Mutants, 26, each caught by a unit test** (a script outside the repository, which counts a mutant caught when `cancho test` exits
+  non-zero): two parameters read as unbalanced; a second `{`, a `}` with no `{`, two `}`, a brace in a `:name`, an unclosed `{` taken;
+  an empty `:name` and `{}` taken; an empty segment, a rest not last and no leading `/` taken; the same paths not refused, or refused
+  whatever the method; the renamed not refused; names compared only in the first segment; prefixes or suffixes not compared; a rest the
+  same as a parameter; literals compared as equal; a longer template the same; the root the same as anything; a tag swapped; only a rest
+  found as a capture; a capture's name taken with its braces; a `:` written as `{` in the middle of a segment; `same_path` by text. **A
+  27th, a refused template taken (no trap in `declare`), is not caught by a unit test:** a trap ends `cancho test`, so it is shown by
+  hand: a copy of `examples/mounted` that declares `GET /items/:key` after `GET /items/{id}` exits with status 132 (SIGILL) at start-up,
+  and with the mutant it starts and listens (`std.route` takes the second pattern and never reaches it). A first version told a whole
+  `{id}` from `pre{id}suf` (two kinds); the mutants that merged them, or skipped the second when looking for a capture, survived, because
+  nothing here reads the difference, and the branch was removed.
+* **What it costs** was not measured: a declaration compares its template with every operation's (start-up work); a request pays what
+  `std.route` pays for its rule 2 (`docs/http.md` §5.2: a second pass over the candidates, and a comparison of templates).
+* **Mutants of the precedence** are `std.route`'s, not this layer's (it has no code for it): 19, each caught by `tests/lex/route_test.cho`
+  (`docs/http.md` §5.2).
+
+### 19.6 The compiler it needs
+
+`std.route`'s `{name}` and rule 2 are in cancho `dee12353` (main), which `CANCHO_REV` in `.github/workflows/ci.yml` pins. With the
+compiler pinned before (`cb0d734b`) `operation` traps on any template with a brace, `examples/mounted` does not start, and
+`tests/template_test.cho` and `tests/mounted_e2e.py` fail. Everything in §19.5 was run with a compiler built from `dee12353` by
+`scripts/build-standalone.sh` (stage 2 equal to stage 3), and `CANCHO_DIR` a checkout of that commit.

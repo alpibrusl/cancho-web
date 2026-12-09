@@ -8,12 +8,15 @@ edition 5;
 //
 //     GET  <prefix>/health          {"ok":true}
 //     GET  <prefix>/items?limit=    the first `limit` items of a fixed catalogue of three (`limit` 1..100, 10 if absent)
-//     GET  <prefix>/items/:id       one of them (`id` 1..99), or a 404
+//     GET  <prefix>/items/{id}      one of them (`id` 1..99), or a 404
+//     POST <prefix>/items/{id}:archive   archive one (a custom method: the parameter is part of a segment, `docs/design.md` section 19), or a 404
+//     POST <prefix>/items/latest    archive the newest (a literal segment where `/items/{id}` has a parameter: this template wins the path, so
+//                                   `GET <prefix>/items/latest` is a 405, not `getItem` with `id` `latest`)
 //     OPTIONS <prefix>/items        declared here, to answer a CORS preflight: 204, `Allow` and the policy's `Access-Control-*` headers
 //     GET  <prefix>/openapi.json    the document; its `servers` is the prefix
 //
 // Every other path is not the API's (`web.dispatch` answers `web.not_mine()`), and this program answers it as a static site would: `GET /`
-// is a page, anything else a plain-text 404. An `OPTIONS` to `<prefix>/health` or `<prefix>/items/:id` is answered by the layer (a 204 with
+// is a page, anything else a plain-text 404. An `OPTIONS` to `<prefix>/health` or `<prefix>/items/{id}` is answered by the layer (a 204 with
 // `Allow` and no `Access-Control-*` header, `docs/design.md` section 16); `/items` declares its own, so it is routed here. It refuses to start (exit status 2) with a prefix `web.mount` does not take.
 //
 // Authority (`cancho authority`): `net_in`, `conn_*`, `poll`, `clock`, `heap`, `args`, `err_write`; no `ffi`, no file.
@@ -88,7 +91,7 @@ fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, we
     api = web.respond(heap, api, op_list, 200, "the first items", page);
     api = web.respond_problem(heap, api, op_list, 422);
 
-    let (a3, op_get) = web.operation(heap, api, "GET", "/items/:id", "getItem");
+    let (a3, op_get) = web.operation(heap, api, "GET", "/items/{id}", "getItem");
     api = web.path_param(heap, a3, op_get, "id", id);
     api = web.respond(heap, api, op_get, 200, "the item", item);
     api = web.respond_problem(heap, api, op_get, 404);
@@ -99,8 +102,21 @@ fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, we
     api = web.respond_empty(heap, a4, op_options, 204, "the methods of /items, and who may call them from another origin");
     api = web.response_header(heap, api, op_options, "Access-Control-Allow-Origin");
 
-    let (a5, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
-    api = web.mount(heap, a5, prefix);
+    // Declared after `/items/{id}`, which also fits `/items/1:archive` (with `id` `1:archive`): the route with literal text beside its
+    // parameter claims the path whatever the order (`std.route` rule 2), so `POST` is this and `GET /items/1:archive` a 405.
+    let (a5, op_archive) = web.operation(heap, api, "POST", "/items/{id}:archive", "archiveItem");
+    api = web.path_param(heap, a5, op_archive, "id", id);
+    api = web.respond(heap, api, op_archive, 200, "the item, archived", item);
+    api = web.respond_problem(heap, api, op_archive, 404);
+    api = web.respond_problem(heap, api, op_archive, 422);
+
+    // Declared after `/items/{id}`, which also fits `/items/latest`: the literal segment claims the path whatever the order (`std.route`
+    // rule 2), so `POST` is this and `GET /items/latest` a 405 whose `Allow` is this template's.
+    let (a6, op_latest) = web.operation(heap, api, "POST", "/items/latest", "archiveLatest");
+    api = web.respond(heap, a6, op_latest, 200, "the newest item, archived", item);
+
+    let (a7, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
+    api = web.mount(heap, a7, prefix);
 
     api = web.component(heap, api, "Item", item);
     api = web.component(heap, api, "Page", page);
@@ -190,6 +206,16 @@ fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, 
             return server.reply_as(heap, routed, 404, "application/problem+json", "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such item\"}", keep, "");
         }
         return answer_json(heap, routed, put_item(heap, json.writer(heap, 64), item), keep);
+    }
+    if id == 5 {
+        let item = web.int_arg(args, 0);
+        if item > 3 {
+            return server.reply_as(heap, routed, 404, "application/problem+json", "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"no such item\"}", keep, "");
+        }
+        return answer_json(heap, routed, put_item(heap, json.writer(heap, 64), item), keep);
+    }
+    if id == 6 {
+        return answer_json(heap, routed, put_item(heap, json.writer(heap, 64), 3), keep);
     }
     if id == 4 {
         return server.reply_empty(heap, routed, 204, keep, "Allow: GET, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n");

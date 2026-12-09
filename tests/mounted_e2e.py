@@ -9,7 +9,9 @@ its own refusals included (404, 405, 422); a path outside it, the same path with
 by the application, not the layer; the document says `servers: [{"url": "/api"}]`, is valid OpenAPI 3.1, and every answer of the API
 conforms to it, which Schemathesis also checks from the document alone; the copy at the root is as an API that was never mounted.
 An `OPTIONS` (section 16) to a path the API has is the layer's 204 with `Allow` and no CORS header, except on `/items`, which declares its
-own and answers it with its CORS policy; outside the prefix it is the application's.
+own and answers it with its CORS policy; outside the prefix it is the application's. `POST /items/{id}:archive` (section 19) is a parameter
+that is part of a segment: it claims `/items/1:archive` from `/items/{id}`, though declared after it, so `GET /items/1:archive` is a 405
+with `Allow: POST, OPTIONS`; `/items/1%3Aarchive` is `getItem`'s, with an `id` of `1:archive` that its schema refuses.
 """
 import http.client
 import json
@@ -68,11 +70,15 @@ def call(port, method, path):
     return r.status, r, body
 
 
-def conforms(path, status, r, body):
+def conforms(path, status, r, body, method="GET"):
     """An answer of the API is one its document declares for that operation and status, with a body its schema accepts."""
     rel = path.split("?")[0][len("/api"):]
-    template = "/items/{id}" if rel.startswith("/items/") else rel
-    responses = DOC["paths"][template]["get"]["responses"]
+    template = rel
+    if rel == "/items/latest":
+        template = rel
+    elif rel.startswith("/items/"):
+        template = "/items/{id}:archive" if method == "POST" else "/items/{id}"
+    responses = DOC["paths"][template][method.lower()]["responses"]
     assert str(status) in responses, (path, status, "is not a status the document declares")
     declared = responses[str(status)]
     if "$ref" in declared:
@@ -94,6 +100,49 @@ class UnderThePrefix(unittest.TestCase):
         self.assertEqual(json.loads(call(MOUNTED, "GET", "/api/items?limit=2")[2]),
                          {"items": [{"id": 1, "name": "one"}, {"id": 2, "name": "two"}]})
         self.assertEqual(json.loads(call(MOUNTED, "GET", "/api/items/3")[2]), {"id": 3, "name": "three"})
+
+    def test_a_parameter_that_is_part_of_a_segment(self):
+        for port, prefix in [(MOUNTED, "/api"), (ROOT_PORT, "")]:
+            for method, path, status in [("POST", "/items/2:archive", 200), ("POST", "/items/%32:archive", 200), ("POST", "/items/7:archive", 404),
+                                         ("POST", "/items/0:archive", 422), ("POST", "/items/x:archive", 422), ("GET", "/items/2", 200),
+                                         ("GET", "/items/2%3Aarchive", 422)]:
+                got, r, body = call(port, method, prefix + path)
+                self.assertEqual(got, status, (prefix, method, path))
+                conforms("/api" + path, got, r, body, method)
+            self.assertEqual(json.loads(call(port, "POST", prefix + "/items/2:archive")[2]), {"id": 2, "name": "two"})
+            # the narrow route claims the path: GET is not one of its methods
+            status, r, body = call(port, "GET", prefix + "/items/2:archive")
+            self.assertEqual((status, r.getheader("Allow")), (405, "POST, OPTIONS"))
+            # `getItem` takes a value with a `:` whole when no narrow route claims it, and its schema refuses it
+            status, r, body = call(port, "GET", prefix + "/items/2:other")
+            self.assertEqual([(e["pointer"], e["code"]) for e in json.loads(body)["errors"]], [("/path/id", "type")])
+            # `%3A` is not the `:` of the template: the bare route, whose value is judged decoded, and POST is not one of its methods
+            status, r, body = call(port, "POST", prefix + "/items/2%3Aarchive")
+            self.assertEqual((status, r.getheader("Allow")), (405, "GET, OPTIONS"))
+            # no value, a `/` in the value, a suffix that is not the template's: no route
+            # (`/items/:archive` and `/items/2:archived` are `getItem`'s path, so POST is its 405)
+            self.assertEqual(call(port, "POST", prefix + "/items/:archive")[0], 405)
+            self.assertEqual(call(port, "POST", prefix + "/items/2:archived")[0], 405)
+            self.assertEqual(call(port, "POST", prefix + "/items/a/b:archive")[0], 404)
+            # the layer's 204 lists what is routed for the path
+            status, r, body = call(port, "OPTIONS", prefix + "/items/2:archive")
+            self.assertEqual((status, r.getheader("Allow")), (204, "POST, OPTIONS"))
+        self.assertEqual(DOC["paths"]["/items/{id}:archive"]["post"]["operationId"], "archiveItem")
+        self.assertEqual(DOC["paths"]["/items/{id}:archive"]["parameters"][0]["name"], "id")
+
+    def test_a_literal_segment_wins_over_a_parameter(self):
+        for port, prefix in [(MOUNTED, "/api"), (ROOT_PORT, "")]:
+            status, r, body = call(port, "POST", prefix + "/items/latest")
+            self.assertEqual((status, json.loads(body)), (200, {"id": 3, "name": "three"}))
+            conforms("/api/items/latest", status, r, body, "POST")
+            # `/items/latest` is its own template's path: GET is a 405 that lists its methods, not `getItem` refusing `id` `latest`
+            status, r, body = call(port, "GET", prefix + "/items/latest")
+            self.assertEqual((status, r.getheader("Allow")), (405, "POST, OPTIONS"))
+            status, r, body = call(port, "OPTIONS", prefix + "/items/latest")
+            self.assertEqual((status, r.getheader("Allow")), (204, "POST, OPTIONS"))
+            # every other value is still `getItem`'s
+            self.assertEqual(call(port, "GET", prefix + "/items/3")[0], 200)
+            self.assertEqual(call(port, "POST", prefix + "/items/3")[0], 405)
 
     def test_the_layer_answers_its_own_refusals_under_the_prefix(self):
         status, r, body = call(MOUNTED, "GET", "/api/nope")
@@ -155,7 +204,7 @@ class Options(unittest.TestCase):
 class TheDocument(unittest.TestCase):
     def test_it_names_the_prefix_as_its_server_and_is_valid_openapi_3_1(self):
         self.assertEqual(DOC["servers"], [{"url": "/api"}])
-        self.assertEqual(sorted(DOC["paths"]), ["/health", "/items", "/items/{id}"])
+        self.assertEqual(sorted(DOC["paths"]), ["/health", "/items", "/items/latest", "/items/{id}", "/items/{id}:archive"])
         validate_openapi(DOC)
 
     def test_generated_requests_from_the_document_get_conforming_answers(self):

@@ -9,7 +9,7 @@ env:
   # The two sibling checkouts the build reads packages from, and the compiler
   # that builds them. The locks in deps/ pin source hashes; these pin the
   # repositories (and the compiler, whose bundled `std` no lock records).
-  CANCHO_REV: cb0d734b954596c0c5b3d7bc7018f100057a5e2a
+  CANCHO_REV: dee12353e4fd099a409a41a681e6b0729bfebf7d
   SCHEMA_REV: 78d550d3567e3733643435d3fd9c0fbb8cb785ba
   PG_REV: 9af7b9e8783517b4b3993581d06b6d8587f802c6
 
@@ -134,6 +134,7 @@ jobs:
           $CANCHO test tests/options_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO test tests/cookie_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO test tests/always_test.cho src/*.cho build/deps/*.cho --std
+          $CANCHO test tests/template_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO fmt --check examples src tests
 
       # What the users service can touch, as `cancho authority` reports it, is pinned in docs/authority.json: a new capability or foreign

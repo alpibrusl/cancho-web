@@ -24,9 +24,10 @@ fn op_at[&a](api: &a Api, op: int) -> [] int {
     return vec.get(api.index, 2 * op);
 }
 
-// Whether operations at records `i` and `j` have the same path.
+// Whether operations at records `i` and `j` have the same path: their templates fit the same paths (`/items/:id` and `/items/{id}`), which
+// `template_takes` lets through only with the parameters named alike, so the document writes them as one (§19).
 fn same_path[&a](api: &a Api, i: int, j: int) -> [] bool {
-    return bytes.equal(text_of(api, rec(api, i, 1), rec(api, i, 2)), text_of(api, rec(api, j, 1), rec(api, j, 2)));
+    return tpl_same_paths(text_of(api, rec(api, i, 1), rec(api, i, 2)), text_of(api, rec(api, j, 1), rec(api, j, 2)));
 }
 
 // The record index of the component whose schema is `node`, or -1.
@@ -129,7 +130,8 @@ fn put_schema_with[&h, &a, &s, &l](heap: &!h Heap, w: json.Writer, api: &a Api, 
     return o;
 }
 
-// `/users/:id` as `/users/{id}`, `/files/*rest` as `/files/{rest}`.
+// `/users/:id` as `/users/{id}`, `/files/*rest` as `/files/{rest}`; a segment that is not a `:` or `*` parameter, `{id}:cancel` among
+// them, as declared (§19: an OpenAPI 3.1 path template already).
 fn put_path_key[&h, &p](heap: &!h Heap, w: json.Writer, pattern: &p [byte]) -> [heap] json.Writer {
     var out = buffer.empty(heap, 64);
     var in_param = false;
@@ -140,7 +142,8 @@ fn put_path_key[&h, &p](heap: &!h Heap, w: json.Writer, pattern: &p [byte]) -> [
             out = buffer.push(heap, out, byte_of(125));
             in_param = false;
         }
-        if !in_param && (c == 58 || c == 42) {
+        let starts_segment = i > 0 && int_of(pattern[i - 1]) == 47;
+        if starts_segment && (c == 58 || c == 42) {
             out = buffer.push(heap, out, byte_of(123));
             in_param = true;
         } else {

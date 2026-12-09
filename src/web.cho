@@ -216,11 +216,19 @@ fn method_key(code: int) -> [] &static [byte] {
 }
 
 fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte], documented: int) -> [heap] (Api, int) {
-    let Api { router, recs, text, ops, index } = a;
     let code = method_code(method);
     if code < 0 {
-        return (Api { router: router, recs: recs, text: text, ops: ops, index: index }, 0 - 1);
+        return (a, 0 - 1);
     }
+    // A template `template_takes` refuses is the program's mistake, found when the API is declared (§19); its tag is a call away.
+    var refused = 0;
+    borrow a as &ar in {
+        refused = template_takes(ar, method, pattern);
+    }
+    if refused != 0 {
+        trap();
+    }
+    let Api { router, recs, text, ops, index } = a;
     let id = ops + 1;
     let r = route.add(heap, router, method, pattern, id);
     let (t1, path_at) = text_add(heap, text, pattern);
@@ -236,8 +244,9 @@ fn declare[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &
 
 // A documented operation: routed, and written into the OpenAPI `paths`. Answers the
 // api and the route id (`-1` and nothing registered for a method other than GET,
-// POST, PUT, PATCH, DELETE, OPTIONS). `pattern` is a `std.route` pattern (`/users/:id`); the
-// document writes it as `/users/{id}`.
+// POST, PUT, PATCH, DELETE, OPTIONS). `pattern` is a `std.route` pattern (`/users/:id`,
+// `/users/{id}`, `/tasks/{id}:cancel`); the document writes `:id` as `{id}` and the rest as
+// declared. Traps on a pattern `template_takes` refuses (§19).
 pub fn operation[&h, &m, &p, &o](heap: &!h Heap, a: Api, method: &m [byte], pattern: &p [byte], operation_id: &o [byte]) -> [heap] (Api, int) {
     return declare(heap, a, method, pattern, operation_id, 1);
 }
@@ -1121,32 +1130,6 @@ pub fn text_start[&g](args: &g [int], slot: int) -> [] int {
 
 pub fn text_end[&g](args: &g [int], slot: int) -> [] int {
     return args[2 * slot + 1];
-}
-
-// Which capture of the route pattern the path parameter `name` is: 0 for the first `:` or `*`
-// segment, and so on; -1 if the pattern has no such parameter.
-fn capture_index[&p, &n](pattern: &p [byte], name: &n [byte]) -> [] int {
-    var i = 0;
-    var c = 0;
-    while i < len(pattern) {
-        if int_of(pattern[i]) == 47 {
-            let from = i + 1;
-            var to = from;
-            while to < len(pattern) && int_of(pattern[to]) != 47 {
-                to = to + 1;
-            }
-            if to > from && (int_of(pattern[from]) == 58 || int_of(pattern[from]) == 42) {
-                if bytes.equal(pattern[from + 1..to], name) {
-                    return c;
-                }
-                c = c + 1;
-            }
-            i = to;
-        } else {
-            i = i + 1;
-        }
-    }
-    return 0 - 1;
 }
 
 fn code_name_of(code: int) -> [] &static [byte] {
