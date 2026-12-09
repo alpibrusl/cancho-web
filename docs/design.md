@@ -1489,3 +1489,112 @@ parameter there is part of a segment, not the whole of it.
 compiler pinned before (`cb0d734b`) `operation` traps on any template with a brace, `examples/mounted` does not start, and
 `tests/template_test.cho` and `tests/mounted_e2e.py` fail. Everything in §19.5 was run with a compiler built from `dee12353` by
 `scripts/build-standalone.sh` (stage 2 equal to stage 3), and `CANCHO_DIR` a checkout of that commit.
+
+## 20. A page that shows the document
+
+Status: **built** (designed first; §20.6 says what was built and shown), on the compiler CI pins (cancho `dee12353`).
+
+### 20.1 What is asked for
+
+FastAPI serves its OpenAPI document and also a page at `/docs` that shows it to a person: every operation, its parameters, its body
+and its answers, with a form to send a request. This layer writes the document (`web.openapi`) and has no page. A person reads the
+JSON, or loads it into a viewer.
+
+### 20.2 What there is **[read]**
+
+* **FastAPI's page** is Swagger UI: an HTML page that loads about 1.4 MB of third-party JavaScript and CSS (Apache-2.0), from a CDN by
+  default, and points it at the document. Redoc is the same idea (MIT, about 1 MB, no form to send a request).
+* **Here,** a service is one binary, and what it may touch is reported by `cancho authority` and pinned (§4). Serving a viewer's files
+  from disk would add `fs_read` to every service's report; embedding them would add a megabyte or more to every binary, and a pinned
+  third-party program to keep up to date. A CDN would be a page that loads code from a server the service does not run.
+* **The document is already the whole contract** (§8), and `std.json` reads it without allocating a tree: a tape of three ints a node,
+  each pointing into the source (`std/json.cho`; a number or a string node holds its byte range in the source).
+
+### 20.3 The design
+
+* **`web.docs_page(heap, doc, doc_url) -> buffer.Buffer`**: one self-contained HTML page written from an OpenAPI document as text, the
+  one `web.openapi` wrote. It is written from the document, not from the declaration, so the page shows exactly what the document
+  says and the reading of the declaration is not written a second time. `doc_url` is the link to the document as the page should write
+  it (`openapi.json` for a page served beside it).
+* **What the page holds,** in the document's order:
+  * the title and version (`info`), and a link to the document;
+  * every operation, each a `<details>` element closed by default, its `<summary>` the method, the path and the `operationId` (and
+    `summary`, when there is one); inside: `description`, `security`, the parameters (the path's and the operation's) with where each
+    is, whether it is required, and its schema; the request body's media types and schemas; each response's status, description,
+    media types and schemas;
+  * the components (`components.schemas` and `components.responses`), each with an anchor.
+* **A schema is shown as its JSON text,** indented, with each `$ref` to `#/components/schemas/X` or `#/components/responses/X` a link to
+  that component's anchor. A string is shown as it is written in the document (its escapes kept), a number as its text.
+* **A form to send a request,** in each operation: a field for each path, query and header parameter, a text area for a JSON body when
+  there is one, and a button. A short script in the page (written here, no third-party code) builds the URL from `servers[0].url`, or
+  from the page's own origin when there is no `servers`, sends the request with `fetch` on the page's origin, and shows the status,
+  the headers and the body. A field at the top takes a bearer token, held in the page only (never stored), and sent as
+  `Authorization: Bearer ...` when it is not empty. Cookie parameters get no field: a page's script cannot set a `Cookie` header.
+* **Everything from the document is escaped** for HTML (`&`, `<`, `>`, `"`, `'`), in text and in attributes. The script reads what it
+  needs from `data-` attributes of the form, never from text written into the script, so a name in the document cannot become code.
+  An anchor's `id` is the component's name escaped for HTML; a link's `href` is the same name percent-encoded.
+* **No input reaches a panic.** A document that is not JSON, or JSON that is not an object, is a page that says so (`<p>` with the
+  parser's message), and a member of the wrong kind (`paths` an array, a parameter a string) is skipped as if it were not there.
+* **Served by the application,** like the document: it declares the route with `internal` (served, not documented) and answers the bytes
+  with `text/html; charset=utf-8`. The page is written once, at start-up, from the document.
+* **Nothing new in what a service may touch:** `docs_page` is pure (`[heap]` only), and the page asks the browser to load nothing from
+  anywhere (no external script, style, font or image).
+
+### 20.4 Held to (fixed before the code)
+
+* **Unit tests** in `tests/docs_test.cho`: an operation's whole `<details>` block for a small document, derived by hand and compared byte
+  for byte; escaping of each of the five characters in text and in an attribute; a `$ref` as a link and a percent-encoded `href`; path
+  parameters and operation parameters both shown, a cookie parameter given no field; a body's text area only for an operation with a
+  body; `servers` read for the base; a document that is not JSON, that is not an object, and members of the wrong kinds, each a page and
+  no trap; the page has no `src=` or `href=` that leaves it (only `#...` and `doc_url`).
+* **On a socket:** `examples/mounted` serves `/docs` beside `/openapi.json` (under `/api` and at the root); `tests/mounted_e2e.py` checks
+  the status, the media type, that every operation of the document is on the page, that the link to the document resolves, and that the
+  page's tags balance. The document is unchanged (an `internal` route is not in it), so Schemathesis runs as before.
+* **In a browser,** by hand: the page of the mounted example opened, an operation sent from its form, and the answer shown.
+* **Mutants** of the new code, each caught by a unit test, listed in §20.5.
+
+### 20.5 Not in it
+
+* No `$ref` other than to `#/components/schemas/...` and `#/components/responses/...` is a link (the layer writes no other).
+* No validation of a body in the page: the server judges it, and its refusal is what the form shows.
+* A service whose `Content-Security-Policy` forbids inline script (`always_headers`, §18) gets a page that reads but cannot send; the page
+  says nothing about it. Moving the script to a second route is open.
+
+### 20.6 As built, and what was shown
+
+* **In `src/docs_page.cho`** (a fifth file of the module, 626 lines; `scripts/publish.sh` joins it and the store was republished):
+  `docs_page` and its private helpers, each named `dp_...` (the module is one scope, and `openapi.cho` already has a `put_operation`).
+  The style and the script are written a line at a time: a cancho string literal does not span lines. A response that is a `$ref` is
+  shown as the component's name, linked; a `$ref` inside a schema as its JSON text, linked. `examples/mounted` declares `GET /docs` with
+  `internal` after `/openapi.json` and writes the page once in `setup`. `src/web.cho` is unchanged (1,862 lines).
+* **Unit tests, seven, in `tests/docs_test.cho`:** `test_an_operation_is_its_block_derived_by_hand` (`getItem`'s whole block, written
+  out from §20.3 before the code ran, equal byte for byte; the `POST`'s path-level field and body; the components and the header),
+  `test_everything_from_the_document_is_escaped`, `test_a_reference_is_a_link_to_its_component_percent_encoded`,
+  `test_the_base_is_a_path_on_this_origin_or_nothing` (seven bases), `test_the_page_loads_nothing_and_links_only_to_itself_and_the_document`,
+  `test_a_document_that_is_not_what_the_layer_writes_is_a_page` (not JSON, empty, an array, a string, and members of every wrong kind:
+  a page each and no trap) and `test_a_schema_is_its_json_text_and_the_link_to_the_document_escaped`. The 63 tests of the other five
+  files pass unchanged; CI runs the new file.
+* **On a socket:** `tests/mounted_e2e.py`, 14 tests (two new): `GET /api/docs` and `GET /docs` at the root are 200
+  `text/html; charset=utf-8`; the page's tags balance (an `html.parser` that pops each closing tag), nothing on it loads anything (no
+  `src`, no `<link>`); its `op-` ids are the document's six `operationId`s and its `schema-` ids the document's schemas; every `#`
+  link names an id on the page, and the one other link resolves from `/api/docs` to `/api/openapi.json`, which is the document;
+  `data-base` is `/api` under the prefix and empty at the root; `/docs` is not in the document, `GET /docs` outside the prefix is the
+  application's 404 and `POST /api/docs` a 405. Schemathesis runs on the unchanged document and passes.
+* **In a browser** (the mounted example under `/api`): the page shows the six operations; `getItem` opened, `id` 2 typed and sent, and
+  the form showed `200 OK`, its headers and `{"id":2,"name":"two"}`. The page made two requests, itself and that one, and logged
+  nothing to the console.
+* **Mutants, 38, each caught by a unit test** (a script outside the repository: one at a time, baseline first, the source restored and
+  compared after each): each of the five escapes dropped; a space or a `/` left unencoded, a wrong hex letter or nibble; each anchor
+  misnamed; an empty component name linked; a response's link as JSON text, a schema's `$ref` not linked; the base taking `//`, an
+  escaped string or any text; a cookie given a field, `required` dropped or swapped, the path-level rows or fields dropped, a text area
+  for every operation; any key taken as a method, an operation that is not an object taken, a document that is not an object taken;
+  indentation, commas and numbers; a string decoded in a schema; an empty group of components headed, a heading with no components;
+  a response `$ref` ignored; the title, the summary, the capital method; the link to the document and an operation id unescaped.
+  **Four survived the first tests** (commas, numbers, an empty group, the document's link unescaped): no test had a schema with two
+  members or a number, an empty group, or a `doc_url` to escape. The seventh test was written for them.
+* **Nothing else changed:** `tests/e2e.py` three ways (35 tests each; a throwaway PostgreSQL 16), `tests/guarded_e2e.py` (10) and
+  `tests/formed_e2e.py` (15) pass, the six authority reports are unchanged (the page adds nothing a service may touch), the store is
+  what `src/*.cho` publishes, `cancho fmt --check` passes, and the site's checks pass.
+* **Not run here:** `benches/check.sh` (its C server includes `sys/epoll.h`, which macOS does not have; CI runs it on Linux), and a page
+  for a large document: its size and the time to write it were not measured.
+

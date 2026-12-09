@@ -135,6 +135,7 @@ jobs:
           $CANCHO test tests/cookie_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO test tests/always_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO test tests/template_test.cho src/*.cho build/deps/*.cho --std
+          $CANCHO test tests/docs_test.cho src/*.cho build/deps/*.cho --std
           $CANCHO fmt --check examples src tests
 
       # What the users service can touch, as `cancho authority` reports it, is pinned in docs/authority.json: a new capability or foreign

@@ -11,9 +11,13 @@ conforms to it, which Schemathesis also checks from the document alone; the copy
 An `OPTIONS` (section 16) to a path the API has is the layer's 204 with `Allow` and no CORS header, except on `/items`, which declares its
 own and answers it with its CORS policy; outside the prefix it is the application's. `POST /items/{id}:archive` (section 19) is a parameter
 that is part of a segment: it claims `/items/1:archive` from `/items/{id}`, though declared after it, so `GET /items/1:archive` is a 405
-with `Allow: POST, OPTIONS`; `/items/1%3Aarchive` is `getItem`'s, with an `id` of `1:archive` that its schema refuses.
+with `Allow: POST, OPTIONS`; `/items/1%3Aarchive` is `getItem`'s, with an `id` of `1:archive` that its schema refuses. `GET /docs` (section 20)
+is the page that shows the document: HTML, every operation on it, its tags balanced, its link to the document resolving, and nothing loaded
+from anywhere; it is not in the document.
 """
+import html.parser
 import http.client
+import urllib.parse
 import json
 import os
 import socket
@@ -215,6 +219,66 @@ class TheDocument(unittest.TestCase):
             capture_output=True, text=True, env=dict(os.environ, SCHEMATHESIS_HOOKS=""), timeout=600)
         sys.stdout.write(run.stdout[-2000:])
         self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-1500:])
+
+
+VOID = {"meta", "input", "br", "hr", "img", "link", "source", "area", "base", "col", "embed", "track", "wbr"}
+
+
+class Balance(html.parser.HTMLParser):
+    """Every element that is not void is closed, in order; the ids, the links and anything that would load are collected."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.open, self.bad, self.ids, self.hrefs, self.loads = [], [], [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if "id" in a:
+            self.ids.append(a["id"])
+        if "href" in a:
+            self.hrefs.append(a["href"])
+        if "src" in a or tag == "link":
+            self.loads.append((tag, a))
+        if tag not in VOID:
+            self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        if not self.open or self.open.pop() != tag:
+            self.bad.append(tag)
+
+
+class ThePage(unittest.TestCase):
+    def page(self, port, path):
+        status, r, body = call(port, "GET", path)
+        self.assertEqual((status, r.getheader("Content-Type")), (200, "text/html; charset=utf-8"))
+        p = Balance()
+        p.feed(body.decode("utf-8"))
+        p.close()
+        self.assertEqual((p.open, p.bad, p.loads), ([], [], []))
+        return body.decode("utf-8"), p
+
+    def test_it_shows_every_operation_and_links_to_the_document(self):
+        text, p = self.page(MOUNTED, "/api/docs")
+        ops = sorted(o["operationId"] for item in DOC["paths"].values() for m, o in item.items() if isinstance(o, dict) and "operationId" in o)
+        self.assertEqual(len(ops), 6)
+        self.assertEqual(sorted(i[3:] for i in p.ids if i.startswith("op-")), ops)
+        self.assertEqual(sorted(i[7:] for i in p.ids if i.startswith("schema-")), sorted(DOC["components"]["schemas"]))
+        self.assertIn('<main data-base="/api">', text)
+        self.assertIn("<title>Items API</title>", text)
+        for href in p.hrefs:
+            if not href.startswith("#"):
+                target = urllib.parse.urljoin("/api/docs", href)
+                self.assertEqual(target, "/api/openapi.json")
+                self.assertEqual(json.loads(call(MOUNTED, "GET", target)[2]), DOC)
+            else:
+                self.assertIn(urllib.parse.unquote(href[1:]), p.ids)
+
+    def test_it_is_not_in_the_document_and_is_at_the_root_too(self):
+        self.assertNotIn("/docs", DOC["paths"])
+        text, p = self.page(ROOT_PORT, "/docs")
+        self.assertIn('<main data-base="">', text)
+        self.assertEqual(call(MOUNTED, "GET", "/docs")[0], 404)
+        self.assertEqual(call(MOUNTED, "POST", "/api/docs")[0], 405)
 
 
 class AtTheRoot(unittest.TestCase):
