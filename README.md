@@ -58,6 +58,7 @@ custom-method style `POST /tasks/{id}:cancel` or as `GET /files/{name}.json` ([`
   document writes the template as declared. An empty name, an unpaired brace, `{a}-{b}`, and a template that fits exactly the paths of another are refused at
   declaration, each with a rule tag (`web.template_takes`, `web.template_rule`).
 * **A contract that is a file.** The served document is byte for byte the checked-in `openapi.json`, and Schemathesis generates requests from it.
+* **A page that shows it.** `web.docs_page(heap, doc, "openapi.json")` writes one HTML page from the document: every operation with its parameters, body and answers, the components, and a form that sends a request from the page. No third-party code and nothing loaded from elsewhere; the application serves it on an `internal` route, as `examples/mounted` does at `/docs`.
 * **Who may call, declared and enforced.** Bearer schemes, `require` and `no_auth` are written to the document and can be read back, and `web.guard` checks a request against them: 401, 403, or through. The tokens are data, not a callback.
 * **Under a prefix, beside a site.** `web.mount(heap, api, "/api")` serves the API, declared without the prefix, under `/api/`; `dispatch`
   answers `web.not_mine()` for every other path, so the same server can serve its pages, and the document's `servers` says `/api`.
@@ -466,6 +467,7 @@ src/web.cho                the declaration layer: operations, parameters, bodies
 src/openapi.cho            the rest of the module `web`: the OpenAPI document written from the same declaration
 src/refusals.cho           and its error forms (an API's own error shape) and `check_body`, the request body judged
 src/templates.cho          and the path templates: what an operation's path may be, refused with a rule tag at declaration
+src/docs_page.cho          and the page that shows the document (`web.docs_page`): every operation, the components, a form to send each
 examples/users/users.cho   the service: schemas, the declared API, handlers, store, the loop
 examples/users/openapi.json  the contract as a file, checked against what the service serves
 scripts/build.sh          fetch + verify the locked packages, then build
@@ -476,13 +478,14 @@ docs/authority-*.json     the same for guarded, mounted, formed, users_pg (it ad
 deps/*.lock               the packages this builds against, pinned by hash
 tests/e2e.py              the end-to-end tests (real binary, real sockets, Schemathesis)
 examples/guarded/         `web.guard`, `web.log_line` and `web.always_headers` on a socket; tests/guarded_e2e.py holds it to its document
-examples/mounted/         `web.mount`: the API under a prefix and a page at the root, a declared `OPTIONS`, `POST /items/{id}:archive` and `/items/latest`; tests/mounted_e2e.py holds it to its document
+examples/mounted/         `web.mount`: the API under a prefix and a page at the root, a declared `OPTIONS`, `POST /items/{id}:archive` and `/items/latest`, `/docs`; tests/mounted_e2e.py holds it to its document
 examples/formed/          `web.check_body` and an error form: every refusal in the API's own shape, and two cookies; tests/formed_e2e.py holds it to its document
 tests/web_test.cho         unit tests of `web`: documents derived by hand, compared byte for byte
 tests/options_test.cho     unit tests of the `OPTIONS` answers, whole answers derived by hand
 tests/cookie_test.cho      unit tests of cookie parameters: slots, refusals and the document, derived by hand
 tests/always_test.cho      unit tests of the lines on every answer: each answer of the layer whole, and what a declaration may be
 tests/template_test.cho    unit tests of path templates: what a template may be, each refusal's tag, routing and the document
+tests/docs_test.cho        unit tests of the page that shows the document: an operation's block derived by hand, escaping, links, odd documents
 benches/                  the benchmark: the FastAPI, Go (net/http, fasthttp), Rust (axum) and C implementations of the same
                           API, the load generator, and the checks that they do the same work
                           (`ab.sh` times two builds of the service, alternated: is a change free?)

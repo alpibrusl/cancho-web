@@ -1,0 +1,173 @@
+import std.buffer;
+import std.bytes;
+import std.test;
+import web;
+
+// The page that shows the document (`docs/design.md` section 20): an operation's whole block derived by hand, escaping, links, the
+// forms' fields, the base, and documents that are not what the layer writes, each a page and no trap.
+
+// /items/{id}   path-level `id`; GET with a query `v` and a cookie `sid`, a 200 with a schema `$ref` and a 404 that is a response `$ref`
+fn items_doc() -> [] &static [byte] {
+    return "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Items\",\"version\":\"1.0\"},\"servers\":[{\"url\":\"/api\"}],\"paths\":{\"/items/{id}\":{\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\"}}],\"get\":{\"operationId\":\"getItem\",\"parameters\":[{\"name\":\"v\",\"in\":\"query\",\"schema\":{\"type\":\"string\"}},{\"name\":\"sid\",\"in\":\"cookie\",\"schema\":{\"type\":\"string\"}}],\"responses\":{\"200\":{\"description\":\"the item\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Item\"}}}},\"404\":{\"$ref\":\"#/components/responses/NotFound\"}}},\"post\":{\"operationId\":\"setItem\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}},\"responses\":{\"204\":{\"description\":\"set\"}}}}},\"components\":{\"schemas\":{\"Item\":{\"type\":\"object\"}},\"responses\":{\"NotFound\":{\"description\":\"none\"}}}}";
+}
+
+// `getItem`'s block, written out by hand from §20.3.
+fn get_item_block() -> [] &static [byte] {
+    return "<details class=\"op m-get\" id=\"op-getItem\"><summary><span class=\"method\">GET</span> <code class=\"path\">/items/{id}</code> <span class=\"opid\">getItem</span></summary>\n<h4>Parameters</h4><table><tr><th>name</th><th>in</th><th>required</th><th>schema</th></tr>\n<tr><td><code>id</code></td><td>path</td><td>yes</td><td><pre>{\n  \"type\": \"integer\"\n}</pre></td></tr>\n<tr><td><code>v</code></td><td>query</td><td>no</td><td><pre>{\n  \"type\": \"string\"\n}</pre></td></tr>\n<tr><td><code>sid</code></td><td>cookie</td><td>no</td><td><pre>{\n  \"type\": \"string\"\n}</pre></td></tr>\n</table>\n<h4>Responses</h4>\n<p class=\"status\"><code>200</code> the item</p>\n<p class=\"media\"><code>application/json</code></p><pre>{\n  \"$ref\": <a href=\"#schema-Item\">\"#/components/schemas/Item\"</a>\n}</pre>\n<p class=\"status\"><code>404</code> <a href=\"#response-NotFound\">NotFound</a></p>\n<form class=\"try\" data-method=\"GET\" data-path=\"/items/{id}\">\n<label><span>id <small>path</small></span><input name=\"id\" data-in=\"path\" required></label>\n<label><span>v <small>query</small></span><input name=\"v\" data-in=\"query\"></label>\n<button type=\"submit\">Send</button><pre class=\"out\" hidden></pre></form>\n</details>\n";
+}
+
+// The part of `page` from the first `from` to the end of the first `to` after it, or nothing.
+fn part_of[&p, &f, &t](page: &p [byte], from: &f [byte], to: &t [byte]) -> [] &p [byte] {
+    let a = bytes.find(page, from);
+    if a < 0 {
+        return page[0..0];
+    }
+    let b = bytes.find(page[a..len(page)], to);
+    if b < 0 {
+        return page[0..0];
+    }
+    return page[a..a + b + len(to)];
+}
+
+fn has[&h, &d, &n](heap: &!h Heap, doc: &d [byte], needle: &n [byte]) -> [heap] int {
+    let page = web.docs_page(heap, doc, "openapi.json");
+    borrow page as &pb in {
+        test.assert(bytes.find(buffer.bytes(pb), needle) >= 0);
+    }
+    buffer.drop(heap, page);
+    return 0;
+}
+
+fn lacks[&h, &d, &n](heap: &!h Heap, doc: &d [byte], needle: &n [byte]) -> [heap] int {
+    let page = web.docs_page(heap, doc, "openapi.json");
+    borrow page as &pb in {
+        test.assert(bytes.find(buffer.bytes(pb), needle) < 0);
+    }
+    buffer.drop(heap, page);
+    return 0;
+}
+
+// A whole page: it starts as an HTML document and ends closed.
+fn whole[&h, &d](heap: &!h Heap, doc: &d [byte]) -> [heap] int {
+    let page = web.docs_page(heap, doc, "openapi.json");
+    borrow page as &pb in {
+        test.assert(bytes.starts_with(buffer.bytes(pb), "<!doctype html>\n<html lang=\"en\">\n<head>\n"));
+        test.assert(bytes.ends_with(buffer.bytes(pb), "</main>\n</body>\n</html>\n") || bytes.ends_with(buffer.bytes(pb), "</script>\n</body>\n</html>\n"));
+    }
+    buffer.drop(heap, page);
+    return 0;
+}
+
+fn test_an_operation_is_its_block_derived_by_hand[&h](heap: &!h Heap) -> [heap] int {
+    let page = web.docs_page(heap, items_doc(), "openapi.json");
+    borrow page as &pb in {
+        let p = buffer.bytes(pb);
+        test.assert(bytes.equal(part_of(p, "<details class=\"op m-get\"", "</details>\n"), get_item_block()));
+        // the path-level parameter is the POST's too, and its body a text area; the GET has none
+        let post = part_of(p, "<details class=\"op m-post\"", "</details>\n");
+        test.assert(bytes.find(post, "<input name=\"id\" data-in=\"path\" required>") >= 0);
+        test.assert(bytes.find(post, "<h4>Request body <small>required</small></h4>\n<p class=\"media\"><code>application/json</code></p><pre>{\n  \"type\": \"object\"\n}</pre>\n") >= 0);
+        test.assert(bytes.find(post, "<textarea data-in=\"body\" rows=\"6\"></textarea>") >= 0);
+        test.assert(bytes.find(get_item_block(), "<textarea") < 0);
+        // the components, each with its anchor
+        test.assert(bytes.find(p, "<h2>Components</h2>\n<h3>Schemas</h3>\n<section id=\"schema-Item\"><h4>Item</h4><pre>{\n  \"type\": \"object\"\n}</pre></section>\n<h3>Responses</h3>\n<section id=\"response-NotFound\"><h4>NotFound</h4><pre>{\n  \"description\": \"none\"\n}</pre></section>\n") >= 0);
+        test.assert(bytes.find(p, "<main data-base=\"/api\">\n<h1>Items <small>1.0</small></h1>\n<p><a href=\"openapi.json\">the OpenAPI document</a></p>\n") >= 0);
+        test.assert(bytes.find(p, "<title>Items</title>") >= 0);
+    }
+    buffer.drop(heap, page);
+    whole(heap, items_doc());
+    return 0;
+}
+
+fn test_everything_from_the_document_is_escaped[&h](heap: &!h Heap) -> [heap] int {
+    let doc = "{\"info\":{\"title\":\"a<b>&\\\"c\\\"'d'\",\"version\":\"1\"},\"paths\":{\"/x\":{\"get\":{\"operationId\":\"o\\\"><script>\",\"summary\":\"<i>\",\"responses\":{}}}}}";
+    has(heap, doc, "<title>a&lt;b&gt;&amp;&quot;c&quot;&#39;d&#39;</title>");
+    has(heap, doc, "<h1>a&lt;b&gt;&amp;&quot;c&quot;&#39;d&#39; <small>1</small></h1>");
+    has(heap, doc, " id=\"op-o&quot;&gt;&lt;script&gt;\">");
+    has(heap, doc, "<span class=\"opid\">o&quot;&gt;&lt;script&gt;</span> <span class=\"sum\">&lt;i&gt;</span>");
+    lacks(heap, doc, "<i>");
+    // a string's escapes are kept in a schema, and decoded in a name
+    has(heap, "{\"paths\":{},\"components\":{\"schemas\":{\"A\\u00e9\":{\"title\":\"x\\ny\"}}}}", "<section id=\"schema-Aé\"><h4>Aé</h4><pre>{\n  \"title\": \"x\\ny\"\n}</pre>");
+    return 0;
+}
+
+fn test_a_reference_is_a_link_to_its_component_percent_encoded[&h](heap: &!h Heap) -> [heap] int {
+    let doc = "{\"paths\":{},\"components\":{\"schemas\":{\"A B\":{\"items\":{\"$ref\":\"#/components/schemas/A B/é\"}},\"C\":{\"$ref\":\"#/other\"},\"D\":{\"$ref\":\"#/components/schemas/\"}}}}";
+    has(heap, doc, "<section id=\"schema-A B\">");
+    has(heap, doc, "\"$ref\": <a href=\"#schema-A%20B%2F%C3%A9\">\"#/components/schemas/A B/é\"</a>");
+    has(heap, doc, "\"$ref\": \"#/other\"");
+    has(heap, doc, "\"$ref\": \"#/components/schemas/\"");
+    lacks(heap, doc, "href=\"#schema-\"");
+    return 0;
+}
+
+fn test_the_base_is_a_path_on_this_origin_or_nothing[&h](heap: &!h Heap) -> [heap] int {
+    has(heap, "{\"servers\":[{\"url\":\"/api\"}]}", "<main data-base=\"/api\">");
+    has(heap, "{}", "<main data-base=\"\">");
+    has(heap, "{\"servers\":[{\"url\":\"https://elsewhere.example\"}]}", "<main data-base=\"\">");
+    has(heap, "{\"servers\":[{\"url\":\"//elsewhere.example\"}]}", "<main data-base=\"\">");
+    has(heap, "{\"servers\":[{\"url\":\"/a\\\"b\"}]}", "<main data-base=\"\">");
+    has(heap, "{\"servers\":[{\"url\":\"/a&b\"}]}", "<main data-base=\"/a&amp;b\">");
+    has(heap, "{\"servers\":{\"url\":\"/api\"}}", "<main data-base=\"\">");
+    return 0;
+}
+
+fn test_the_page_loads_nothing_and_links_only_to_itself_and_the_document[&h](heap: &!h Heap) -> [heap] int {
+    let page = web.docs_page(heap, items_doc(), "openapi.json");
+    borrow page as &pb in {
+        let p = buffer.bytes(pb);
+        test.assert(bytes.find(p, "src=") < 0);
+        test.assert(bytes.find(p, "<link") < 0);
+        test.assert(bytes.find(p, "url(") < 0);
+        test.assert(bytes.find(p, "@import") < 0);
+        var rest = p;
+        var links = 0;
+        var at = bytes.find(rest, "href=\"");
+        while at >= 0 {
+            let target = rest[at + 6..len(rest)];
+            test.assert(bytes.starts_with(target, "#") || bytes.starts_with(target, "openapi.json\""));
+            links = links + 1;
+            rest = target;
+            at = bytes.find(rest, "href=\"");
+        }
+        test.assert_eq(links, 3);
+    }
+    buffer.drop(heap, page);
+    return 0;
+}
+
+fn test_a_document_that_is_not_what_the_layer_writes_is_a_page[&h](heap: &!h Heap) -> [heap] int {
+    has(heap, "{\"info\":", "<p class=\"bad\">The document could not be read: ");
+    whole(heap, "{\"info\":");
+    has(heap, "", "<p class=\"bad\">The document could not be read: ");
+    has(heap, "[1,2]", "<p class=\"bad\">The document is not a JSON object.</p>");
+    whole(heap, "[1,2]");
+    has(heap, "\"x\"", "<p class=\"bad\">The document is not a JSON object.</p>");
+    // members of the wrong kinds are skipped
+    let odd = "{\"info\":\"x\",\"servers\":5,\"paths\":{\"/a\":[1],\"/b\":{\"parameters\":\"p\",\"get\":{\"operationId\":7,\"parameters\":[1,\"q\",{\"in\":\"query\"},{\"name\":\"n\",\"in\":5}],\"requestBody\":[],\"responses\":[]},\"post\":\"x\",\"weird\":{}}},\"components\":{\"schemas\":[],\"responses\":5}}";
+    has(heap, odd, "<h1>API</h1>");
+    has(heap, odd, "<details class=\"op m-get\"><summary><span class=\"method\">GET</span> <code class=\"path\">/b</code></summary>\n<h4>Parameters</h4>");
+    has(heap, odd, "<tr><td><code></code></td><td>query</td><td>no</td><td></td></tr>\n<tr><td><code>n</code></td><td></td><td>no</td><td></td></tr>\n</table>");
+    has(heap, odd, "<form class=\"try\" data-method=\"GET\" data-path=\"/b\">\n<button type=\"submit\">Send</button>");
+    lacks(heap, odd, "class=\"op m-post\"");
+    lacks(heap, odd, "class=\"op m-weird\"");
+    lacks(heap, odd, "<h2>Components</h2>");
+    whole(heap, odd);
+    has(heap, "{\"paths\":5}", "<h2>Operations</h2>\n</main>");
+    return 0;
+}
+
+fn test_a_schema_is_its_json_text_and_the_link_to_the_document_escaped[&h](heap: &!h Heap) -> [heap] int {
+    // two members and an array: commas, numbers as written, nesting indented
+    has(heap, "{\"components\":{\"schemas\":{\"N\":{\"minimum\":1,\"maximum\":9.5e0,\"enum\":[1,-2],\"x\":null,\"y\":true,\"z\":false,\"e\":{}}}}}", "<pre>{\n  \"minimum\": 1,\n  \"maximum\": 9.5e0,\n  \"enum\": [\n    1,\n    -2\n  ],\n  \"x\": null,\n  \"y\": true,\n  \"z\": false,\n  \"e\": {}\n}</pre>");
+    // an empty group of components has no heading
+    let one = "{\"components\":{\"schemas\":{},\"responses\":{\"R\":{}}}}";
+    has(heap, one, "<h2>Components</h2>\n<h3>Responses</h3>\n<section id=\"response-R\"><h4>R</h4><pre>{}</pre></section>\n");
+    lacks(heap, one, "<h3>Schemas</h3>");
+    let page = web.docs_page(heap, "{}", "a\"b<c>&d");
+    borrow page as &pb in {
+        test.assert(bytes.find(buffer.bytes(pb), "<a href=\"a&quot;b&lt;c&gt;&amp;d\">the OpenAPI document</a>") >= 0);
+    }
+    buffer.drop(heap, page);
+    return 0;
+}

@@ -3416,3 +3416,628 @@ fn capture_index[&p, &n](template: &p [byte], name: &n [byte]) -> [] int {
     }
     return 0 - 1;
 }
+
+// The page that shows the document (`web.docs_page`, `docs/design.md` §20): one self-contained HTML page written from an OpenAPI
+// document as text, the one `web.openapi` wrote. The fifth file of the module `web` (`src/web.cho` holds its imports).
+//
+// Everything the page takes from the document is escaped for HTML; a link to a component is its name percent-encoded. The page loads
+// nothing from anywhere: its style and its script are in it, and the script reads what it needs from `data-` attributes, never from
+// text written into it. A document that is not JSON, or not an object, is a page that says so; a member of the wrong kind is skipped.
+
+// ---------------------------------------------------------------------
+// Escaping
+// ---------------------------------------------------------------------
+
+// `t` appended with `&`, `<`, `>`, `"` and `'` escaped: safe in an element's text and in a quoted attribute.
+fn dp_html_append[&h, &t](heap: &!h Heap, b: buffer.Buffer, t: &t [byte]) -> [heap] buffer.Buffer {
+    var o = b;
+    var i = 0;
+    while i < len(t) {
+        let c = int_of(t[i]);
+        if c == 38 {
+            o = buffer.append(heap, o, "&amp;");
+        } else if c == 60 {
+            o = buffer.append(heap, o, "&lt;");
+        } else if c == 62 {
+            o = buffer.append(heap, o, "&gt;");
+        } else if c == 34 {
+            o = buffer.append(heap, o, "&quot;");
+        } else if c == 39 {
+            o = buffer.append(heap, o, "&#39;");
+        } else {
+            o = buffer.push(heap, o, t[i]);
+        }
+        i = i + 1;
+    }
+    return o;
+}
+
+fn dp_hex_digit(n: int) -> [] byte {
+    if n < 10 {
+        return byte_of(48 + n);
+    }
+    return byte_of(55 + n);
+}
+
+// `t` appended percent-encoded, every byte but the unreserved ones of RFC 3986 (letters, digits, `-`, `.`, `_`, `~`): safe in a
+// fragment, and a browser decodes it back to the `id` it names.
+fn dp_pct_append[&h, &t](heap: &!h Heap, b: buffer.Buffer, t: &t [byte]) -> [heap] buffer.Buffer {
+    var o = b;
+    var i = 0;
+    while i < len(t) {
+        let c = int_of(t[i]);
+        if bytes.is_alpha(c) || bytes.is_digit(c) || c == 45 || c == 46 || c == 95 || c == 126 {
+            o = buffer.push(heap, o, t[i]);
+        } else {
+            o = buffer.push(heap, o, byte_of(37));
+            o = buffer.push(heap, o, dp_hex_digit(c >> 4));
+            o = buffer.push(heap, o, dp_hex_digit(c & 15));
+        }
+        i = i + 1;
+    }
+    return o;
+}
+
+// The string at node `i`, decoded and escaped for HTML; nothing if it is not a string.
+fn dp_put_str[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    if !json.is_string(tape, i) {
+        return b;
+    }
+    let v = key_of(heap, src, tape, i);
+    var o = b;
+    borrow v as &vb in {
+        o = dp_html_append(heap, o, buffer.bytes(vb));
+    }
+    buffer.drop(heap, v);
+    return o;
+}
+
+// The string at node `i`, decoded and percent-encoded; nothing if it is not a string.
+fn dp_put_pct[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    if !json.is_string(tape, i) {
+        return b;
+    }
+    let v = key_of(heap, src, tape, i);
+    var o = b;
+    borrow v as &vb in {
+        o = dp_pct_append(heap, o, buffer.bytes(vb));
+    }
+    buffer.drop(heap, v);
+    return o;
+}
+
+// ---------------------------------------------------------------------
+// A JSON value as its text, indented, with `$ref`s as links
+// ---------------------------------------------------------------------
+
+fn dp_put_indent[&h](heap: &!h Heap, b: buffer.Buffer, depth: int) -> [heap] buffer.Buffer {
+    var o = b;
+    var i = 0;
+    while i < depth {
+        o = buffer.append(heap, o, "  ");
+        i = i + 1;
+    }
+    return o;
+}
+
+// The link a `$ref` string is shown as: `#/components/schemas/X` to `#schema-X`, `#/components/responses/X` to `#response-X`; any
+// other is shown as text. `as_json`: the text is the string as JSON (in a schema); else it is the component's name (a response).
+fn dp_put_ref[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, as_json: bool) -> [heap] buffer.Buffer {
+    let raw = json.string_view(src, tape, i);
+    var o = b;
+    var anchor = "";
+    var name_at = 0;
+    if bytes.starts_with(raw, "#/components/schemas/") {
+        anchor = "#schema-";
+        name_at = 21;
+    } else if bytes.starts_with(raw, "#/components/responses/") {
+        anchor = "#response-";
+        name_at = 23;
+    }
+    if name_at == 0 || len(raw) == name_at {
+        if as_json {
+            o = buffer.append(heap, o, "\"");
+        }
+        o = dp_html_append(heap, o, raw);
+        if as_json {
+            o = buffer.append(heap, o, "\"");
+        }
+        return o;
+    }
+    o = buffer.append(heap, o, "<a href=\"");
+    o = buffer.append(heap, o, anchor);
+    o = dp_pct_append(heap, o, raw[name_at..len(raw)]);
+    o = buffer.append(heap, o, "\">");
+    if as_json {
+        o = buffer.append(heap, o, "\"");
+        o = dp_html_append(heap, o, raw);
+        o = buffer.append(heap, o, "\"");
+    } else {
+        o = dp_html_append(heap, o, raw[name_at..len(raw)]);
+    }
+    return buffer.append(heap, o, "</a>");
+}
+
+// The value at node `i` as JSON text at `depth`, escaped for HTML: strings and numbers as they are written in the document.
+fn dp_put_json[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, depth: int) -> [heap] buffer.Buffer {
+    let kind = json.kind(tape, i);
+    var o = b;
+    if kind == json.kind_object() || kind == json.kind_array() {
+        let is_obj = kind == json.kind_object();
+        let n = json.count(tape, i);
+        var open = "[";
+        var close = "]";
+        if is_obj {
+            open = "{";
+            close = "}";
+        }
+        o = buffer.append(heap, o, open);
+        if n == 0 {
+            return buffer.append(heap, o, close);
+        }
+        o = buffer.append(heap, o, "\n");
+        var k = i + 1;
+        var left = n;
+        while left > 0 {
+            o = dp_put_indent(heap, o, depth + 1);
+            var v = k;
+            if is_obj {
+                o = buffer.append(heap, o, "\"");
+                o = dp_html_append(heap, o, json.string_view(src, tape, k));
+                o = buffer.append(heap, o, "\": ");
+                v = k + 1;
+            }
+            if is_obj && json.string_equals(src, tape, k, "$ref") && json.is_string(tape, v) {
+                o = dp_put_ref(heap, o, src, tape, v, true);
+            } else {
+                o = dp_put_json(heap, o, src, tape, v, depth + 1);
+            }
+            k = json.skip(tape, v);
+            left = left - 1;
+            if left > 0 {
+                o = buffer.append(heap, o, ",");
+            }
+            o = buffer.append(heap, o, "\n");
+        }
+        o = dp_put_indent(heap, o, depth);
+        return buffer.append(heap, o, close);
+    }
+    if kind == json.kind_string() {
+        o = buffer.append(heap, o, "\"");
+        o = dp_html_append(heap, o, json.string_view(src, tape, i));
+        return buffer.append(heap, o, "\"");
+    }
+    if kind == json.kind_int() || kind == json.kind_float() {
+        return dp_html_append(heap, o, src[tape[3 * i + 1]..tape[3 * i + 2]]);
+    }
+    if kind == json.kind_true() {
+        return buffer.append(heap, o, "true");
+    }
+    if kind == json.kind_false() {
+        return buffer.append(heap, o, "false");
+    }
+    return buffer.append(heap, o, "null");
+}
+
+fn dp_put_pre[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    var o = buffer.append(heap, b, "<pre>");
+    o = dp_put_json(heap, o, src, tape, i, 0);
+    return buffer.append(heap, o, "</pre>");
+}
+
+// ---------------------------------------------------------------------
+// An operation
+// ---------------------------------------------------------------------
+
+fn dp_is_method[&s, &t](src: &s [byte], tape: &t [int], k: int) -> [] bool {
+    return json.string_equals(src, tape, k, "get") || json.string_equals(src, tape, k, "put") || json.string_equals(src, tape, k, "post") || json.string_equals(src, tape, k, "delete") || json.string_equals(src, tape, k, "options") || json.string_equals(src, tape, k, "head") || json.string_equals(src, tape, k, "patch") || json.string_equals(src, tape, k, "trace");
+}
+
+// The method at key node `k`, in capitals (it is one of `is_method`'s, so plain ASCII).
+fn dp_put_method[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], k: int) -> [heap] buffer.Buffer {
+    let m = json.string_view(src, tape, k);
+    var o = b;
+    var i = 0;
+    while i < len(m) {
+        o = buffer.push(heap, o, byte_of(bytes.to_upper(int_of(m[i]))));
+        i = i + 1;
+    }
+    return o;
+}
+
+// A row of the parameters' table for each object of the array at node `arr`.
+fn dp_put_param_rows[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], arr: int) -> [heap] buffer.Buffer {
+    var o = b;
+    if !json.is_array(tape, arr) {
+        return o;
+    }
+    var e = arr + 1;
+    var left = json.count(tape, arr);
+    while left > 0 {
+        if json.is_object(tape, e) {
+            o = buffer.append(heap, o, "<tr><td><code>");
+            o = dp_put_str(heap, o, src, tape, json.get(src, tape, e, "name"));
+            o = buffer.append(heap, o, "</code>");
+            let d = json.get(src, tape, e, "description");
+            if json.is_string(tape, d) {
+                o = buffer.append(heap, o, "<br>");
+                o = dp_put_str(heap, o, src, tape, d);
+            }
+            o = buffer.append(heap, o, "</td><td>");
+            o = dp_put_str(heap, o, src, tape, json.get(src, tape, e, "in"));
+            o = buffer.append(heap, o, "</td><td>");
+            if json.to_bool(tape, json.get(src, tape, e, "required")) {
+                o = buffer.append(heap, o, "yes");
+            } else {
+                o = buffer.append(heap, o, "no");
+            }
+            o = buffer.append(heap, o, "</td><td>");
+            let sc = json.get(src, tape, e, "schema");
+            if sc >= 0 {
+                o = dp_put_pre(heap, o, src, tape, sc);
+            }
+            o = buffer.append(heap, o, "</td></tr>\n");
+        }
+        e = json.skip(tape, e);
+        left = left - 1;
+    }
+    return o;
+}
+
+// A field of the form for each path, query and header parameter of the array at node `arr` (a cookie parameter gets none: a page's
+// script cannot set a `Cookie` header).
+fn dp_put_fields[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], arr: int) -> [heap] buffer.Buffer {
+    var o = b;
+    if !json.is_array(tape, arr) {
+        return o;
+    }
+    var e = arr + 1;
+    var left = json.count(tape, arr);
+    while left > 0 {
+        let at = json.get(src, tape, e, "in");
+        let name = json.get(src, tape, e, "name");
+        let field = json.string_equals(src, tape, at, "path") || json.string_equals(src, tape, at, "query") || json.string_equals(src, tape, at, "header");
+        if json.is_object(tape, e) && field && json.is_string(tape, name) {
+            o = buffer.append(heap, o, "<label><span>");
+            o = dp_put_str(heap, o, src, tape, name);
+            o = buffer.append(heap, o, " <small>");
+            o = dp_put_str(heap, o, src, tape, at);
+            o = buffer.append(heap, o, "</small></span><input name=\"");
+            o = dp_put_str(heap, o, src, tape, name);
+            o = buffer.append(heap, o, "\" data-in=\"");
+            o = dp_put_str(heap, o, src, tape, at);
+            o = buffer.append(heap, o, "\"");
+            if json.to_bool(tape, json.get(src, tape, e, "required")) {
+                o = buffer.append(heap, o, " required");
+            }
+            o = buffer.append(heap, o, "></label>\n");
+        }
+        e = json.skip(tape, e);
+        left = left - 1;
+    }
+    return o;
+}
+
+// Each media type of the `content` object at node `content`, and its schema.
+fn dp_put_content[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], content: int) -> [heap] buffer.Buffer {
+    var o = b;
+    if !json.is_object(tape, content) {
+        return o;
+    }
+    var k = content + 1;
+    var left = json.count(tape, content);
+    while left > 0 {
+        o = buffer.append(heap, o, "<p class=\"media\"><code>");
+        o = dp_put_str(heap, o, src, tape, k);
+        o = buffer.append(heap, o, "</code></p>");
+        let sc = json.get(src, tape, k + 1, "schema");
+        if sc >= 0 {
+            o = dp_put_pre(heap, o, src, tape, sc);
+        }
+        o = buffer.append(heap, o, "\n");
+        k = json.skip(tape, k + 1);
+        left = left - 1;
+    }
+    return o;
+}
+
+// The operation at node `op`, method key `mk`, path key `pk`, path-level parameters `pp` (-1: none): its `<details>` block.
+fn dp_put_operation[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], pk: int, mk: int, op: int, pp: int) -> [heap] buffer.Buffer {
+    var o = buffer.append(heap, b, "<details class=\"op m-");
+    o = dp_html_append(heap, o, json.string_view(src, tape, mk));
+    o = buffer.append(heap, o, "\"");
+    let oid = json.get(src, tape, op, "operationId");
+    if json.is_string(tape, oid) {
+        o = buffer.append(heap, o, " id=\"op-");
+        o = dp_put_str(heap, o, src, tape, oid);
+        o = buffer.append(heap, o, "\"");
+    }
+    o = buffer.append(heap, o, "><summary><span class=\"method\">");
+    o = dp_put_method(heap, o, src, tape, mk);
+    o = buffer.append(heap, o, "</span> <code class=\"path\">");
+    o = dp_put_str(heap, o, src, tape, pk);
+    o = buffer.append(heap, o, "</code>");
+    if json.is_string(tape, oid) {
+        o = buffer.append(heap, o, " <span class=\"opid\">");
+        o = dp_put_str(heap, o, src, tape, oid);
+        o = buffer.append(heap, o, "</span>");
+    }
+    let sum = json.get(src, tape, op, "summary");
+    if json.is_string(tape, sum) {
+        o = buffer.append(heap, o, " <span class=\"sum\">");
+        o = dp_put_str(heap, o, src, tape, sum);
+        o = buffer.append(heap, o, "</span>");
+    }
+    o = buffer.append(heap, o, "</summary>\n");
+    let desc = json.get(src, tape, op, "description");
+    if json.is_string(tape, desc) {
+        o = buffer.append(heap, o, "<p class=\"desc\">");
+        o = dp_put_str(heap, o, src, tape, desc);
+        o = buffer.append(heap, o, "</p>\n");
+    }
+    let sec = json.get(src, tape, op, "security");
+    if sec >= 0 {
+        o = buffer.append(heap, o, "<h4>Security</h4>");
+        o = dp_put_pre(heap, o, src, tape, sec);
+        o = buffer.append(heap, o, "\n");
+    }
+    let params = json.get(src, tape, op, "parameters");
+    if json.count(tape, pp) + json.count(tape, params) > 0 {
+        o = buffer.append(heap, o, "<h4>Parameters</h4><table><tr><th>name</th><th>in</th><th>required</th><th>schema</th></tr>\n");
+        o = dp_put_param_rows(heap, o, src, tape, pp);
+        o = dp_put_param_rows(heap, o, src, tape, params);
+        o = buffer.append(heap, o, "</table>\n");
+    }
+    let body = json.get(src, tape, op, "requestBody");
+    if json.is_object(tape, body) {
+        o = buffer.append(heap, o, "<h4>Request body");
+        if json.to_bool(tape, json.get(src, tape, body, "required")) {
+            o = buffer.append(heap, o, " <small>required</small>");
+        }
+        o = buffer.append(heap, o, "</h4>\n");
+        o = dp_put_content(heap, o, src, tape, json.get(src, tape, body, "content"));
+    }
+    let responses = json.get(src, tape, op, "responses");
+    if json.is_object(tape, responses) {
+        o = buffer.append(heap, o, "<h4>Responses</h4>\n");
+        var k = responses + 1;
+        var left = json.count(tape, responses);
+        while left > 0 {
+            let r = k + 1;
+            o = buffer.append(heap, o, "<p class=\"status\"><code>");
+            o = dp_put_str(heap, o, src, tape, k);
+            o = buffer.append(heap, o, "</code> ");
+            let ref = json.get(src, tape, r, "$ref");
+            if json.is_string(tape, ref) {
+                o = dp_put_ref(heap, o, src, tape, ref, false);
+                o = buffer.append(heap, o, "</p>\n");
+            } else {
+                o = dp_put_str(heap, o, src, tape, json.get(src, tape, r, "description"));
+                o = buffer.append(heap, o, "</p>\n");
+                o = dp_put_content(heap, o, src, tape, json.get(src, tape, r, "content"));
+            }
+            k = json.skip(tape, r);
+            left = left - 1;
+        }
+    }
+    o = buffer.append(heap, o, "<form class=\"try\" data-method=\"");
+    o = dp_put_method(heap, o, src, tape, mk);
+    o = buffer.append(heap, o, "\" data-path=\"");
+    o = dp_put_str(heap, o, src, tape, pk);
+    o = buffer.append(heap, o, "\">\n");
+    o = dp_put_fields(heap, o, src, tape, pp);
+    o = dp_put_fields(heap, o, src, tape, params);
+    if json.is_object(tape, body) {
+        o = buffer.append(heap, o, "<label><span>body <small>JSON</small></span><textarea data-in=\"body\" rows=\"6\"></textarea></label>\n");
+    }
+    return buffer.append(heap, o, "<button type=\"submit\">Send</button><pre class=\"out\" hidden></pre></form>\n</details>\n");
+}
+
+// ---------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------
+
+fn dp_put_style[&h](heap: &!h Heap, b: buffer.Buffer) -> [heap] buffer.Buffer {
+    var o = b;
+    o = buffer.append(heap, o, "<style>\n");
+    o = buffer.append(heap, o, ":root{color-scheme:light dark;--fg:#1b1f24;--bg:#fff;--mute:#59636e;--line:#d1d9e0;--code:#f6f8fa;--get:#0969da;--post:#1a7f37;--put:#9a6700;--patch:#8250df;--delete:#cf222e;--other:#59636e}\n");
+    o = buffer.append(heap, o, "@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--bg:#0d1117;--mute:#9198a1;--line:#3d444d;--code:#151b23;--get:#4493f8;--post:#3fb950;--put:#d29922;--patch:#ab7df8;--delete:#f85149;--other:#9198a1}}\n");
+    o = buffer.append(heap, o, "body{margin:0;font:15px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg)}\n");
+    o = buffer.append(heap, o, "main{max-width:960px;margin:0 auto;padding:16px}\n");
+    o = buffer.append(heap, o, "a{color:var(--get)}\n");
+    o = buffer.append(heap, o, "h1 small{color:var(--mute);font-weight:normal;font-size:60%}\n");
+    o = buffer.append(heap, o, "code,pre{font:13px/1.45 ui-monospace,monospace}\n");
+    o = buffer.append(heap, o, "pre{background:var(--code);padding:8px;border-radius:6px;overflow:auto;margin:4px 0}\n");
+    o = buffer.append(heap, o, "details.op{border:1px solid var(--line);border-radius:8px;margin:8px 0;padding:0 12px}\n");
+    o = buffer.append(heap, o, "details.op[open]{padding-bottom:12px}\n");
+    o = buffer.append(heap, o, "summary{cursor:pointer;padding:10px 0;list-style-position:outside}\n");
+    o = buffer.append(heap, o, ".method{display:inline-block;min-width:64px;font-weight:600;color:var(--other)}\n");
+    o = buffer.append(heap, o, ".m-get .method{color:var(--get)}.m-post .method{color:var(--post)}.m-put .method{color:var(--put)}.m-patch .method{color:var(--patch)}.m-delete .method{color:var(--delete)}\n");
+    o = buffer.append(heap, o, ".opid,.sum,small{color:var(--mute)}\n");
+    o = buffer.append(heap, o, "table{border-collapse:collapse;width:100%}\n");
+    o = buffer.append(heap, o, "th,td{text-align:left;vertical-align:top;border-top:1px solid var(--line);padding:4px 8px 4px 0}\n");
+    o = buffer.append(heap, o, "form.try{border-top:1px solid var(--line);margin-top:12px;padding-top:8px}\n");
+    o = buffer.append(heap, o, "label{display:block;margin:6px 0}\n");
+    o = buffer.append(heap, o, "label span{display:block}\n");
+    o = buffer.append(heap, o, "input,textarea{width:100%;box-sizing:border-box;font:13px ui-monospace,monospace;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}\n");
+    o = buffer.append(heap, o, "button{margin-top:8px;padding:6px 16px;border:1px solid var(--line);border-radius:6px;background:var(--code);color:var(--fg);font:inherit;cursor:pointer}\n");
+    o = buffer.append(heap, o, ".bad{color:var(--delete)}\n");
+    o = buffer.append(heap, o, "</style>\n");
+    return o;
+}
+
+// The script of the forms: it reads the method, the path and each field from `data-` attributes, and the base from `main`.
+fn dp_put_script[&h](heap: &!h Heap, b: buffer.Buffer) -> [heap] buffer.Buffer {
+    var o = b;
+    o = buffer.append(heap, o, "<script>\n");
+    o = buffer.append(heap, o, "document.querySelectorAll('form.try').forEach(function (f) {\n");
+    o = buffer.append(heap, o, "  f.addEventListener('submit', function (e) {\n");
+    o = buffer.append(heap, o, "    e.preventDefault();\n");
+    o = buffer.append(heap, o, "    var base = document.querySelector('main').dataset.base || '';\n");
+    o = buffer.append(heap, o, "    var path = f.dataset.path, query = [], headers = {}, body;\n");
+    o = buffer.append(heap, o, "    f.querySelectorAll('[data-in]').forEach(function (x) {\n");
+    o = buffer.append(heap, o, "      var v = x.value, where = x.dataset.in;\n");
+    o = buffer.append(heap, o, "      if (v === '') return;\n");
+    o = buffer.append(heap, o, "      if (where === 'body') { body = v; headers['Content-Type'] = 'application/json'; }\n");
+    o = buffer.append(heap, o, "      else if (where === 'path') path = path.split('{' + x.name + '}').join(encodeURIComponent(v));\n");
+    o = buffer.append(heap, o, "      else if (where === 'query') query.push(encodeURIComponent(x.name) + '=' + encodeURIComponent(v));\n");
+    o = buffer.append(heap, o, "      else if (where === 'header') headers[x.name] = v;\n");
+    o = buffer.append(heap, o, "    });\n");
+    o = buffer.append(heap, o, "    var token = document.getElementById('token').value;\n");
+    o = buffer.append(heap, o, "    if (token !== '') headers['Authorization'] = 'Bearer ' + token;\n");
+    o = buffer.append(heap, o, "    var out = f.querySelector('.out');\n");
+    o = buffer.append(heap, o, "    out.hidden = false;\n");
+    o = buffer.append(heap, o, "    out.textContent = 'sending...';\n");
+    o = buffer.append(heap, o, "    fetch(base + path + (query.length ? '?' + query.join('&') : ''), { method: f.dataset.method, headers: headers, body: body })\n");
+    o = buffer.append(heap, o, "      .then(function (r) {\n");
+    o = buffer.append(heap, o, "        return r.text().then(function (text) {\n");
+    o = buffer.append(heap, o, "          var lines = r.status + ' ' + r.statusText + String.fromCharCode(10);\n");
+    o = buffer.append(heap, o, "          r.headers.forEach(function (v, k) { lines += k + ': ' + v + String.fromCharCode(10); });\n");
+    o = buffer.append(heap, o, "          out.textContent = lines + String.fromCharCode(10) + text;\n");
+    o = buffer.append(heap, o, "        });\n");
+    o = buffer.append(heap, o, "      })\n");
+    o = buffer.append(heap, o, "      .catch(function (err) { out.textContent = String(err); });\n");
+    o = buffer.append(heap, o, "  });\n");
+    o = buffer.append(heap, o, "});\n");
+    o = buffer.append(heap, o, "</script>\n");
+    return o;
+}
+
+// A section for each member of the object at node `obj` (`components.schemas` or `components.responses`), its anchor `prefix` and
+// the member's name.
+fn dp_put_components[&h, &s, &t, &p](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], obj: int, heading: &p [byte], prefix: &p [byte]) -> [heap] buffer.Buffer {
+    var o = b;
+    if !json.is_object(tape, obj) || json.count(tape, obj) == 0 {
+        return o;
+    }
+    o = buffer.append(heap, o, "<h3>");
+    o = buffer.append(heap, o, heading);
+    o = buffer.append(heap, o, "</h3>\n");
+    var k = obj + 1;
+    var left = json.count(tape, obj);
+    while left > 0 {
+        o = buffer.append(heap, o, "<section id=\"");
+        o = buffer.append(heap, o, prefix);
+        o = dp_put_str(heap, o, src, tape, k);
+        o = buffer.append(heap, o, "\"><h4>");
+        o = dp_put_str(heap, o, src, tape, k);
+        o = buffer.append(heap, o, "</h4>");
+        o = dp_put_pre(heap, o, src, tape, k + 1);
+        o = buffer.append(heap, o, "</section>\n");
+        k = json.skip(tape, k + 1);
+        left = left - 1;
+    }
+    return o;
+}
+
+// The base the forms send to: `servers[0].url` when it is a path on this origin (starts with one `/`), else nothing (the page's
+// origin). A server on another origin is not sent to: the page's script talks to the origin that served it.
+fn dp_put_base[&h, &s, &t](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int]) -> [heap] buffer.Buffer {
+    let url = json.get(src, tape, json.at(tape, json.get(src, tape, 0, "servers"), 0), "url");
+    let raw = json.string_view(src, tape, url);
+    if json.string_plain(tape, url) && len(raw) > 0 && int_of(raw[0]) == 47 && !bytes.starts_with(raw, "//") {
+        return dp_html_append(heap, b, raw);
+    }
+    return b;
+}
+
+fn dp_put_body[&h, &s, &t, &u](heap: &!h Heap, b: buffer.Buffer, src: &s [byte], tape: &t [int], doc_url: &u [byte]) -> [heap] buffer.Buffer {
+    let info = json.get(src, tape, 0, "info");
+    let title = json.get(src, tape, info, "title");
+    var o = buffer.append(heap, b, "<main data-base=\"");
+    o = dp_put_base(heap, o, src, tape);
+    o = buffer.append(heap, o, "\">\n<h1>");
+    if json.is_string(tape, title) {
+        o = dp_put_str(heap, o, src, tape, title);
+    } else {
+        o = buffer.append(heap, o, "API");
+    }
+    let version = json.get(src, tape, info, "version");
+    if json.is_string(tape, version) {
+        o = buffer.append(heap, o, " <small>");
+        o = dp_put_str(heap, o, src, tape, version);
+        o = buffer.append(heap, o, "</small>");
+    }
+    o = buffer.append(heap, o, "</h1>\n<p><a href=\"");
+    o = dp_html_append(heap, o, doc_url);
+    o = buffer.append(heap, o, "\">the OpenAPI document</a></p>\n");
+    let desc = json.get(src, tape, info, "description");
+    if json.is_string(tape, desc) {
+        o = buffer.append(heap, o, "<p>");
+        o = dp_put_str(heap, o, src, tape, desc);
+        o = buffer.append(heap, o, "</p>\n");
+    }
+    o = buffer.append(heap, o, "<p><label><span>Bearer token <small>sent with each request below, kept in this page only</small></span><input id=\"token\" type=\"password\" autocomplete=\"off\"></label></p>\n<h2>Operations</h2>\n");
+    let paths = json.get(src, tape, 0, "paths");
+    if json.is_object(tape, paths) {
+        var k = paths + 1;
+        var left = json.count(tape, paths);
+        while left > 0 {
+            let item = k + 1;
+            if json.is_object(tape, item) {
+                let pp = json.get(src, tape, item, "parameters");
+                var m = item + 1;
+                var ml = json.count(tape, item);
+                while ml > 0 {
+                    if dp_is_method(src, tape, m) && json.is_object(tape, m + 1) {
+                        o = dp_put_operation(heap, o, src, tape, k, m, m + 1, pp);
+                    }
+                    m = json.skip(tape, m + 1);
+                    ml = ml - 1;
+                }
+            }
+            k = json.skip(tape, item);
+            left = left - 1;
+        }
+    }
+    let comps = json.get(src, tape, 0, "components");
+    let schemas = json.get(src, tape, comps, "schemas");
+    let responses = json.get(src, tape, comps, "responses");
+    if json.count(tape, schemas) + json.count(tape, responses) > 0 {
+        o = buffer.append(heap, o, "<h2>Components</h2>\n");
+        o = dp_put_components(heap, o, src, tape, schemas, "Schemas", "schema-");
+        o = dp_put_components(heap, o, src, tape, responses, "Responses", "response-");
+    }
+    return buffer.append(heap, o, "</main>\n");
+}
+
+// The page that shows `doc`, an OpenAPI document (the one `web.openapi` wrote), with a link to it at `doc_url`: every operation, its
+// parameters, its body and its answers, the components, and a form for each operation that sends a request from the page.
+// `docs/design.md` §20. A `doc` that is not JSON, or not an object, is a page that says so.
+pub fn docs_page[&h, &d, &u](heap: &!h Heap, doc: &d [byte], doc_url: &u [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.empty(heap, 2 * len(doc) + 8192);
+    b = buffer.append(heap, b, "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
+    let tape = box_slice(heap, json.tape_len(doc), 0);
+    borrow mut tape as &!tw in {
+        let r = json.parse(doc, contents(tw));
+        if r < 0 || !json.is_object(contents(tw), 0) {
+            b = buffer.append(heap, b, "API</title>\n");
+            b = dp_put_style(heap, b);
+            b = buffer.append(heap, b, "</head>\n<body>\n<main>\n<h1>API</h1>\n<p class=\"bad\">");
+            if r < 0 {
+                b = buffer.append(heap, b, "The document could not be read: ");
+                b = dp_html_append(heap, b, json.error_message(json.error_code(r)));
+                b = buffer.append(heap, b, " (at byte ");
+                b = buffer.push_nat(heap, b, json.error_position(r));
+                b = buffer.append(heap, b, ").");
+            } else {
+                b = buffer.append(heap, b, "The document is not a JSON object.");
+            }
+            b = buffer.append(heap, b, "</p>\n</main>\n");
+        } else {
+            let title = json.get(doc, contents(tw), json.get(doc, contents(tw), 0, "info"), "title");
+            if json.is_string(contents(tw), title) {
+                b = dp_put_str(heap, b, doc, contents(tw), title);
+            } else {
+                b = buffer.append(heap, b, "API");
+            }
+            b = buffer.append(heap, b, "</title>\n");
+            b = dp_put_style(heap, b);
+            b = buffer.append(heap, b, "</head>\n<body>\n");
+            b = dp_put_body(heap, b, doc, contents(tw), doc_url);
+            b = dp_put_script(heap, b);
+        }
+    }
+    unbox_slice(heap, tape);
+    return buffer.append(heap, b, "</body>\n</html>\n");
+}

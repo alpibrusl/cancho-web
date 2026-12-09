@@ -14,6 +14,7 @@ edition 5;
 //                                   `GET <prefix>/items/latest` is a 405, not `getItem` with `id` `latest`)
 //     OPTIONS <prefix>/items        declared here, to answer a CORS preflight: 204, `Allow` and the policy's `Access-Control-*` headers
 //     GET  <prefix>/openapi.json    the document; its `servers` is the prefix
+//     GET  <prefix>/docs            the page that shows the document (`web.docs_page`, `docs/design.md` section 20), written once at start-up
 //
 // Every other path is not the API's (`web.dispatch` answers `web.not_mine()`), and this program answers it as a static site would: `GET /`
 // is a page, anything else a plain-text 404. An `OPTIONS` to `<prefix>/health` or `<prefix>/items/{id}` is answered by the layer (a 204 with
@@ -49,7 +50,7 @@ fn number_of[&t](text: &t [byte]) -> [] int {
     return n;
 }
 
-fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, web.Api, buffer.Buffer) {
+fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, web.Api, buffer.Buffer, buffer.Buffer) {
     var s = schema.empty(heap);
     let (s1, alive) = schema.new_bool(heap, s);
     let (s2, health) = schema.new_object(heap, s1, true);
@@ -116,7 +117,8 @@ fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, we
     api = web.respond(heap, a6, op_latest, 200, "the newest item, archived", item);
 
     let (a7, op_doc) = web.internal(heap, api, "GET", "/openapi.json");
-    api = web.mount(heap, a7, prefix);
+    let (a8, op_page) = web.internal(heap, a7, "GET", "/docs");
+    api = web.mount(heap, a8, prefix);
 
     api = web.component(heap, api, "Item", item);
     api = web.component(heap, api, "Page", page);
@@ -129,7 +131,12 @@ fn setup[&h, &p](heap: &!h Heap, prefix: &p [byte]) -> [heap] (schema.Schema, we
             doc = web.openapi(heap, ar, sr, "Items API", "1.0.0");
         }
     }
-    return (s, api, doc);
+    var page = buffer.empty(heap, 16);
+    borrow doc as &db in {
+        buffer.drop(heap, page);
+        page = web.docs_page(heap, buffer.bytes(db), "openapi.json");
+    }
+    return (s, api, doc, page);
 }
 
 fn item_name(id: int) -> [] &static [byte] {
@@ -170,7 +177,7 @@ fn static_file[&h, &q, &t](heap: &!h Heap, request: &q [byte], table: &t [int], 
 }
 
 // One parsed request in, one response appended to `out`.
-fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, sc: &sc schema.Schema, doc: &d [byte], request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], limit_slot: int, out: buffer.Buffer) -> [heap] buffer.Buffer {
+fn handle[&h, &r, &sc, &d, &e, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, sc: &sc schema.Schema, doc: &d [byte], page: &e [byte], request: &q [byte], table: &t [int], params: &!p [int], args: &!g [int], scratch: &!x [byte], limit_slot: int, out: buffer.Buffer) -> [heap] buffer.Buffer {
     let keep = http.keeps_alive(table);
     let (routed, id) = web.dispatch(heap, api, sc, request, table, params, args, scratch, out, keep);
     if id == web.answered() {
@@ -220,6 +227,9 @@ fn handle[&h, &r, &sc, &d, &q, &t, &p, &g, &x](heap: &!h Heap, api: &r web.Api, 
     if id == 4 {
         return server.reply_empty(heap, routed, 204, keep, "Allow: GET, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n");
     }
+    if id == 8 {
+        return server.reply_as(heap, routed, 200, "text/html; charset=utf-8", page, keep, "");
+    }
     return server.reply(heap, routed, 200, doc, keep);
 }
 
@@ -227,7 +237,7 @@ fn run[&h, &k, &l, &i, &x](heap: &!h Heap, clock: &k Clock, listener: &!l Listen
     match poller_new() {
         Polling::Ok(p) => {
             var srv = server.open(heap, p, listener, 16384, 0, 9);
-            let (sc, api, doc) = setup(heap, prefix);
+            let (sc, api, doc, page) = setup(heap, prefix);
             var taken = true;
             var limit_slot = 0;
             borrow api as &ar in {
@@ -237,6 +247,7 @@ fn run[&h, &k, &l, &i, &x](heap: &!h Heap, clock: &k Clock, listener: &!l Listen
             if !taken {
                 server.close(heap, srv);
                 buffer.drop(heap, doc);
+                buffer.drop(heap, page);
                 web.drop(heap, api);
                 schema.drop(heap, sc);
                 return 2;
@@ -281,7 +292,9 @@ fn run[&h, &k, &l, &i, &x](heap: &!h Heap, clock: &k Clock, listener: &!l Listen
                                         borrow api as &ar in {
                                             borrow sc as &scr in {
                                                 borrow doc as &dr in {
-                                                    out = handle(heap, ar, scr, buffer.bytes(dr), server.head(sr), server.parsed(sr), contents(pw), contents(aw), contents(cw), limit_slot, out);
+                                                    borrow page as &gr in {
+                                                        out = handle(heap, ar, scr, buffer.bytes(dr), buffer.bytes(gr), server.head(sr), server.parsed(sr), contents(pw), contents(aw), contents(cw), limit_slot, out);
+                                                    }
                                                 }
                                             }
                                         }
@@ -300,6 +313,7 @@ fn run[&h, &k, &l, &i, &x](heap: &!h Heap, clock: &k Clock, listener: &!l Listen
             server.close(heap, srv);
             buffer.drop(heap, out);
             buffer.drop(heap, doc);
+            buffer.drop(heap, page);
             web.drop(heap, api);
             schema.drop(heap, sc);
             unbox_slice(heap, scratch);
