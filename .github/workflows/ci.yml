@@ -10,7 +10,7 @@ env:
   # that builds them. The locks in deps/ pin source hashes; these pin the
   # repositories (and the compiler, whose bundled `std` no lock records).
   CANCHO_REV: cb0d734b954596c0c5b3d7bc7018f100057a5e2a
-  SCHEMA_REV: ab15474b0974f96fc71595520774bd2f17a7e3b9
+  SCHEMA_REV: 78d550d3567e3733643435d3fd9c0fbb8cb785ba
   PG_REV: 9af7b9e8783517b4b3993581d06b6d8587f802c6
 
 jobs:
