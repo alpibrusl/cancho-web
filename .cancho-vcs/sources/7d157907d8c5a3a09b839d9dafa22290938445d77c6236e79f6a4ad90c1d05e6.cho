@@ -28,13 +28,14 @@ module web;
 //
 // Representation: a router, a text pool (every name, path and description,
 // appended once), and one `Vec[int]` of 8-int records, the first int saying what
-// the record is. Declaring is `O(1)` a call; `openapi` scans the records, which is
-// start-up work on a few dozen of them.
+// the record is. Declaring is `O(1)` a call but for `template_takes`, which compares a new template with every earlier operation's;
+// `openapi` builds an index of the records in one pass and writes from it (`docs/design.md` §21).
 
 import std.buffer;
 import std.bytes;
 import std.http;
 import std.json;
+import std.map;
 import std.route;
 import std.vec;
 import schema;
@@ -1885,22 +1886,215 @@ fn op_at[&a](api: &a Api, op: int) -> [] int {
     return vec.get(api.index, 2 * op);
 }
 
-// Whether operations at records `i` and `j` have the same path: their templates fit the same paths (`/items/:id` and `/items/{id}`), which
-// `template_takes` lets through only with the parameters named alike, so the document writes them as one (§19).
-fn same_path[&a](api: &a Api, i: int, j: int) -> [] bool {
-    return tpl_same_paths(text_of(api, rec(api, i, 1), rec(api, i, 2)), text_of(api, rec(api, j, 1), rec(api, j, 2)));
+// ---------------------------------------------------------------------
+// The index of the declaration (`docs/design.md` §21): built once by `openapi`, in one pass over the records, so that writing the
+// document walks each operation's own records and each path's own operations instead of scanning them all again.
+// ---------------------------------------------------------------------
+
+// One slice of ints. Its header: the number of records, of operations, of schema nodes a component may be, the API's default form
+// record and its default item record (-1 each when there is none). Then the sections `ix_at` places, each filled with -1 at first.
+fn ix_header() -> [] int {
+    return 8;
 }
 
-// The record index of the component whose schema is `node`, or -1.
-fn comp_of[&a](api: &a Api, node: int) -> [] int {
+// Where section `s` begins. Per record (by its record index over `rec_width()`): 0 the next record of the same operation, 6 the next
+// path parameter of the same path. Per operation (1-based): 1 its first record, 2 its path's number, 3 the next operation of its path,
+// 7 its last record so far. Per path: 4 its first operation, 5 its first path parameter, 8 its last operation so far, 9 its last path
+// parameter so far. Per schema node: 10 the component it is.
+fn ix_at[&x](x: &x [int], s: int) -> [] int {
+    let r = x[0];
+    let o = x[1] + 1;
+    if s == 0 {
+        return ix_header();
+    }
+    if s == 6 {
+        return ix_header() + r;
+    }
+    if s == 10 {
+        return ix_header() + 2 * r + 8 * o;
+    }
+    // sections 1 to 5 and 7 to 9, one int per operation (a path has at most as many numbers as there are operations)
+    var k = s;
+    if s > 6 {
+        k = s - 1;
+    }
+    return ix_header() + 2 * r + (k - 1) * o;
+}
+
+fn ix_size(recs: int, ops: int, nodes: int) -> [] int {
+    return ix_header() + 2 * recs + 8 * (ops + 1) + nodes;
+}
+
+// How many schema nodes a component may be: one more than the largest component's node.
+fn ix_nodes[&a](api: &a Api) -> [] int {
+    var n = 0;
     var i = 0;
     while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_comp() && rec(api, i, 3) == node {
-            return i;
+        if rec(api, i, 0) == tag_comp() && rec(api, i, 3) >= n {
+            n = rec(api, i, 3) + 1;
         }
         i = i + rec_width();
     }
-    return 0 - 1;
+    return n;
+}
+
+// Whether a record of tag `t` belongs to the operation in its field 1 (the records `put_operation` and the refusal schemas read).
+fn ix_owned(t: int) -> [] bool {
+    return t == tag_param() || t == tag_resp() || t == tag_body() || t == tag_words() || t == tag_note() || t == tag_form() || t == tag_stream() || t == tag_item();
+}
+
+// The shape of operation record `r`'s template: one part per segment, a literal's text, a parameter's prefix and suffix with its name
+// left out, or a rest, so that two templates have the same shape exactly when `tpl_same_paths` calls them the same. A template it does
+// not know (an empty segment, which `template_takes` refuses) is given a shape of its own.
+fn ix_shape[&h, &a](heap: &!h Heap, api: &a Api, r: int) -> [heap] buffer.Buffer {
+    let t = text_of(api, rec(api, r, 1), rec(api, r, 2));
+    var b = buffer.empty(heap, 2 * len(t) + 16);
+    if len(t) == 1 {
+        return buffer.append(heap, b, "/");
+    }
+    var i = 1;
+    while i <= len(t) {
+        var e = i;
+        while e < len(t) && int_of(t[e]) != 47 {
+            e = e + 1;
+        }
+        let (k, open, ns, ne) = tpl_segment(t, i, e);
+        if e == i || k < 0 {
+            b = buffer.append(heap, b, "#");
+            return buffer.push_nat(heap, b, r);
+        }
+        if k == 0 {
+            b = buffer.append(heap, b, "L");
+            b = buffer.push_nat(heap, b, e - i);
+            b = buffer.append(heap, b, ":");
+            b = buffer.append(heap, b, t[i..e]);
+        } else if k == 2 {
+            b = buffer.append(heap, b, "*");
+        } else if int_of(t[i]) == 58 {
+            b = buffer.append(heap, b, "P0:0:");
+        } else {
+            b = buffer.append(heap, b, "P");
+            b = buffer.push_nat(heap, b, open - i);
+            b = buffer.append(heap, b, ":");
+            b = buffer.append(heap, b, t[i..open]);
+            b = buffer.push_nat(heap, b, e - (ne + 1));
+            b = buffer.append(heap, b, ":");
+            b = buffer.append(heap, b, t[ne + 1..e]);
+        }
+        b = buffer.append(heap, b, "/");
+        i = e + 1;
+    }
+    return b;
+}
+
+// Append record `i` to a chain: `head` and `tail` are where the chain's first and last records are kept, `link` the section of links.
+fn ix_link[&x](x: &!x [int], head: int, tail: int, link: int, i: int, unit: int) -> [] int {
+    let last = x[tail];
+    if last < 0 {
+        x[head] = i;
+    } else {
+        x[link + last / unit] = i;
+    }
+    x[tail] = i;
+    return i;
+}
+
+// Fill `x` (sized by `ix_size`, every int -1) from the records.
+fn ix_build[&h, &a, &x](heap: &!h Heap, api: &a Api, x: &!x [int], nodes: int) -> [heap] int {
+    let w = rec_width();
+    x[0] = vec.size(api.recs) / w;
+    x[1] = api.ops;
+    x[2] = nodes;
+    let ops = api.ops;
+    let comps = ix_at(x, 10);
+    var i = 0;
+    while i < vec.size(api.recs) {
+        let t = rec(api, i, 0);
+        let op = rec(api, i, 1);
+        if ix_owned(t) && op >= 1 && op <= ops {
+            ix_link(x, ix_at(x, 1) + op, ix_at(x, 7) + op, ix_at(x, 0), i, w);
+        }
+        if t == tag_form() && op == 0 - 1 && x[3] < 0 {
+            x[3] = i;
+        }
+        if t == tag_item() && op == 0 - 1 && x[4] < 0 {
+            x[4] = i;
+        }
+        if t == tag_comp() && rec(api, i, 3) >= 0 && rec(api, i, 3) < nodes && x[comps + rec(api, i, 3)] < 0 {
+            x[comps + rec(api, i, 3)] = i;
+        }
+        i = i + w;
+    }
+    // each operation's path, numbered in the order paths first appear
+    var paths = map.empty(heap, ops + 1, 0 - 1, 2117);
+    var count = 0;
+    var op = 0;
+    i = 0;
+    while i < vec.size(api.recs) {
+        if rec(api, i, 0) == tag_op() {
+            op = op + 1;
+            let shape = ix_shape(heap, api, i);
+            var g = 0 - 1;
+            borrow shape as &sb in {
+                borrow paths as &pr in {
+                    g = map.get(pr, buffer.bytes(sb), 0 - 1);
+                }
+                if g < 0 {
+                    g = count;
+                    count = count + 1;
+                    paths = map.put(heap, paths, buffer.bytes(sb), g);
+                }
+            }
+            buffer.drop(heap, shape);
+            x[ix_at(x, 2) + op] = g;
+            // operations are numbered, so the links of section 3 are by number: `unit` 1
+            ix_link(x, ix_at(x, 4) + g, ix_at(x, 8) + g, ix_at(x, 3), op, 1);
+        }
+        i = i + w;
+    }
+    map.drop(heap, paths);
+    // each path's path parameters, in the order declared
+    i = 0;
+    while i < vec.size(api.recs) {
+        if rec(api, i, 0) == tag_param() && rec(api, i, 2) == 0 && rec(api, i, 1) >= 1 && rec(api, i, 1) <= ops {
+            let g = x[ix_at(x, 2) + rec(api, i, 1)];
+            ix_link(x, ix_at(x, 5) + g, ix_at(x, 9) + g, ix_at(x, 6), i, w);
+        }
+        i = i + w;
+    }
+    return count;
+}
+
+// The first of operation `op`'s records, then each next one, -1 after the last.
+fn ix_first[&x](x: &x [int], op: int) -> [] int {
+    return x[ix_at(x, 1) + op];
+}
+
+fn ix_next[&x](x: &x [int], i: int) -> [] int {
+    return x[ix_at(x, 0) + i / rec_width()];
+}
+
+// The component whose schema is `node` (the first declared), or -1.
+fn ix_comp[&x](x: &x [int], node: int) -> [] int {
+    if node < 0 || node >= x[2] {
+        return 0 - 1;
+    }
+    return x[ix_at(x, 10) + node];
+}
+
+// Operation `op`'s own record of `tag` (the first declared), else the API's default (`own_or_default`, from the index).
+fn ix_own_or_default[&a, &x](api: &a Api, x: &x [int], tag: int, op: int) -> [] int {
+    var i = ix_first(x, op);
+    while i >= 0 {
+        if rec(api, i, 0) == tag {
+            return i;
+        }
+        i = ix_next(x, i);
+    }
+    if tag == tag_form() {
+        return x[3];
+    }
+    return x[4];
 }
 
 fn has_component[&a, &n](api: &a Api, name: &n [byte]) -> [] bool {
@@ -1916,8 +2110,8 @@ fn has_component[&a, &n](api: &a Api, name: &n [byte]) -> [] bool {
 
 // `"schema": ...` for `node`: a `$ref` if it is a component, else the generated JSON
 // Schema inline.
-fn put_schema[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, node: int) -> [heap] json.Writer {
-    return put_schema_with(heap, w, api, sc, node, "");
+fn put_schema[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int], node: int) -> [heap] json.Writer {
+    return put_schema_with(heap, w, api, sc, x, node, "");
 }
 
 // The JSON text of the default of the parameter record `i` (`5`, `-3`, `true`, `"asc"`), or an empty buffer if it has none.
@@ -1949,9 +2143,9 @@ fn default_literal[&h, &a, &s](heap: &!h Heap, api: &a Api, sc: &s schema.Schema
 }
 
 // `"schema": ...` for `node`, with `"default": <literal>` in it if `literal` is not empty.
-fn put_schema_with[&h, &a, &s, &l](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, node: int, literal: &l [byte]) -> [heap] json.Writer {
+fn put_schema_with[&h, &a, &s, &x, &l](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int], node: int, literal: &l [byte]) -> [heap] json.Writer {
     var o = json.put_key(heap, w, "schema");
-    let c = comp_of(api, node);
+    let c = ix_comp(x, node);
     if c >= 0 {
         o = json.begin_object(heap, o);
         o = json.put_key(heap, o, "$ref");
@@ -2024,33 +2218,36 @@ fn put_path_key[&h, &p](heap: &!h Heap, w: json.Writer, pattern: &p [byte]) -> [
 }
 
 // The record of the description of the parameter named at `at`..`at + n` of operation `op`, or -1 (the last one declared wins).
-fn note_of[&a](api: &a Api, op: int, at: int, n: int) -> [] int {
+fn note_of[&a, &x](api: &a Api, x: &x [int], op: int, at: int, n: int) -> [] int {
     var found = 0 - 1;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_note() && rec(api, i, 1) == op && bytes.equal(text_of(api, rec(api, i, 2), rec(api, i, 3)), text_of(api, at, n)) {
+    if op < 1 || op > api.ops {
+        return found;
+    }
+    var i = ix_first(x, op);
+    while i >= 0 {
+        if rec(api, i, 0) == tag_note() && bytes.equal(text_of(api, rec(api, i, 2), rec(api, i, 3)), text_of(api, at, n)) {
             found = i;
         }
-        i = i + rec_width();
+        i = ix_next(x, i);
     }
     return found;
 }
 
 // The record of the `kind` words of operation `op`, or -1 (the last one declared wins).
-fn words_of[&a](api: &a Api, op: int, kind: int) -> [] int {
+fn words_of[&a, &x](api: &a Api, x: &x [int], op: int, kind: int) -> [] int {
     var found = 0 - 1;
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_words() && rec(api, i, 1) == op && rec(api, i, 2) == kind {
+    var i = ix_first(x, op);
+    while i >= 0 {
+        if rec(api, i, 0) == tag_words() && rec(api, i, 2) == kind {
             found = i;
         }
-        i = i + rec_width();
+        i = ix_next(x, i);
     }
     return found;
 }
 
 // One parameter object: `{"name", "in", "required", "schema"}`.
-fn put_param[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, i: int) -> [heap] json.Writer {
+fn put_param[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int], i: int) -> [heap] json.Writer {
     var o = json.begin_object(heap, w);
     o = json.put_key(heap, o, "name");
     o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
@@ -2066,32 +2263,28 @@ fn put_param[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s sch
     }
     o = json.put_key(heap, o, "required");
     o = json.put_bool(heap, o, rec(api, i, 6) == 1);
-    let n = note_of(api, rec(api, i, 1), rec(api, i, 3), rec(api, i, 4));
+    let n = note_of(api, x, rec(api, i, 1), rec(api, i, 3), rec(api, i, 4));
     if n >= 0 {
         o = json.put_key(heap, o, "description");
         o = json.put_string(heap, o, text_of(api, rec(api, n, 4), rec(api, n, 5)));
     }
     let literal = default_literal(heap, api, sc, i);
     borrow literal as &lb in {
-        o = put_schema_with(heap, o, api, sc, rec(api, i, 5), buffer.bytes(lb));
+        o = put_schema_with(heap, o, api, sc, x, rec(api, i, 5), buffer.bytes(lb));
     }
     buffer.drop(heap, literal);
     return json.end_object(heap, o);
 }
 
-// Whether a path parameter named like the one at record `i` was already declared, by an
-// operation with the path of operation record `first`, at an earlier record.
-fn path_param_seen[&a](api: &a Api, first: int, i: int) -> [] bool {
-    var j = 0;
-    while j < i {
-        if rec(api, j, 0) == tag_param() && rec(api, j, 2) == 0 && bytes.equal(text_of(api, rec(api, j, 3), rec(api, j, 4)), text_of(api, rec(api, i, 3), rec(api, i, 4))) {
-            // declared earlier: by an operation of this same path?
-            let owner = op_at(api, rec(api, j, 1));
-            if owner >= 0 && same_path(api, first, owner) {
-                return true;
-            }
+// Whether a path parameter named like the one at record `i` was already declared, earlier, by an operation of the same path:
+// `i`'s path's parameters are a chain in the order declared, and those before `i` are the earlier ones.
+fn path_param_seen[&a, &x](api: &a Api, x: &x [int], g: int, i: int) -> [] bool {
+    var j = x[ix_at(x, 5) + g];
+    while j >= 0 && j < i {
+        if bytes.equal(text_of(api, rec(api, j, 3), rec(api, j, 4)), text_of(api, rec(api, i, 3), rec(api, i, 4))) {
+            return true;
         }
-        j = j + rec_width();
+        j = x[ix_at(x, 6) + j / rec_width()];
     }
     return false;
 }
@@ -2105,40 +2298,40 @@ fn put_requirement[&h, &a](heap: &!h Heap, w: json.Writer, api: &a Api, at: int,
     return json.end_object(heap, o);
 }
 
-fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, op: int, at: int) -> [heap] json.Writer {
+fn put_operation[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int], op: int, at: int) -> [heap] json.Writer {
     var o = json.begin_object(heap, w);
     o = json.put_key(heap, o, "operationId");
     o = json.put_string(heap, o, text_of(api, rec(api, at, 4), rec(api, at, 5)));
-    let sum = words_of(api, op, 0);
+    let sum = words_of(api, x, op, 0);
     if sum >= 0 {
         o = json.put_key(heap, o, "summary");
         o = json.put_string(heap, o, text_of(api, rec(api, sum, 3), rec(api, sum, 4)));
     }
-    let desc = words_of(api, op, 1);
+    let desc = words_of(api, x, op, 1);
     if desc >= 0 {
         o = json.put_key(heap, o, "description");
         o = json.put_string(heap, o, text_of(api, rec(api, desc, 3), rec(api, desc, 4)));
     }
 
     var queries = 0;
-    var i = 0;
-    while i < vec.size(api.recs) {
+    var i = ix_first(x, op);
+    while i >= 0 {
         if rec(api, i, 0) == tag_param() && rec(api, i, 1) == op && rec(api, i, 2) >= 1 {
             if queries == 0 {
                 o = json.put_key(heap, o, "parameters");
                 o = json.begin_array(heap, o);
             }
-            o = put_param(heap, o, api, sc, i);
+            o = put_param(heap, o, api, sc, x, i);
             queries = queries + 1;
         }
-        i = i + rec_width();
+        i = ix_next(x, i);
     }
     if queries > 0 {
         o = json.end_array(heap, o);
     }
 
-    i = 0;
-    while i < vec.size(api.recs) {
+    i = ix_first(x, op);
+    while i >= 0 {
         if rec(api, i, 0) == tag_body() && rec(api, i, 1) == op {
             o = json.put_key(heap, o, "requestBody");
             o = json.begin_object(heap, o);
@@ -2148,12 +2341,12 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
             o = json.begin_object(heap, o);
             o = json.put_key(heap, o, "application/json");
             o = json.begin_object(heap, o);
-            o = put_schema(heap, o, api, sc, rec(api, i, 2));
+            o = put_schema(heap, o, api, sc, x, rec(api, i, 2));
             o = json.end_object(heap, o);
             o = json.end_object(heap, o);
             o = json.end_object(heap, o);
         }
-        i = i + rec_width();
+        i = ix_next(x, i);
     }
 
     let open = is_open(api, op);
@@ -2173,8 +2366,8 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
 
     o = json.put_key(heap, o, "responses");
     o = json.begin_object(heap, o);
-    i = 0;
-    while i < vec.size(api.recs) {
+    i = ix_first(x, op);
+    while i >= 0 {
         if rec(api, i, 0) == tag_stream() && rec(api, i, 1) == op {
             var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
             borrow status as &sb in {
@@ -2189,7 +2382,7 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
             o = json.put_key(heap, o, text_of(api, rec(api, i, 6), rec(api, i, 7)));
             o = json.begin_object(heap, o);
             if rec(api, i, 5) >= 0 {
-                o = put_schema(heap, o, api, sc, rec(api, i, 5));
+                o = put_schema(heap, o, api, sc, x, rec(api, i, 5));
             }
             o = json.end_object(heap, o);
             o = json.end_object(heap, o);
@@ -2203,19 +2396,19 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
             buffer.drop(heap, status);
             o = json.begin_object(heap, o);
             let node = rec(api, i, 5);
-            if node == 0 - 2 || node == 0 - 5 && form_of(api, op) < 0 {
+            if node == 0 - 2 || node == 0 - 5 && ix_own_or_default(api, x, tag_form(), op) < 0 {
                 o = json.put_key(heap, o, "$ref");
                 o = json.put_string(heap, o, "#/components/responses/Problem");
             } else if node == 0 - 5 {
                 o = json.put_key(heap, o, "description");
                 o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
-                let f = form_of(api, op);
+                let f = ix_own_or_default(api, x, tag_form(), op);
                 o = json.put_key(heap, o, "content");
                 o = json.begin_object(heap, o);
                 o = json.put_key(heap, o, text_of(api, rec(api, f, 2), rec(api, f, 3)));
                 o = json.begin_object(heap, o);
                 o = json.put_key(heap, o, "schema");
-                let derived = refusal_schema(heap, api, op, rec(api, i, 2));
+                let derived = refusal_schema(heap, api, x, op, rec(api, i, 2));
                 borrow derived as &db in {
                     o = json.put_fragment(heap, o, buffer.bytes(db));
                 }
@@ -2252,14 +2445,14 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
                     o = json.begin_object(heap, o);
                     o = json.put_key(heap, o, "application/json");
                     o = json.begin_object(heap, o);
-                    o = put_schema(heap, o, api, sc, node);
+                    o = put_schema(heap, o, api, sc, x, node);
                     o = json.end_object(heap, o);
                     o = json.end_object(heap, o);
                 }
             }
             o = json.end_object(heap, o);
         }
-        i = i + rec_width();
+        i = ix_next(x, i);
     }
     o = json.end_object(heap, o);
     return json.end_object(heap, o);
@@ -2270,10 +2463,10 @@ fn put_operation[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s
 // ---------------------------------------------------------------------
 
 // The schema of the body of `op`'s refusal with `status`, in its form (which it has).
-fn refusal_schema[&h, &a](heap: &!h Heap, api: &a Api, op: int, status: int) -> [heap] buffer.Buffer {
-    let f = form_of(api, op);
+fn refusal_schema[&h, &a, &x](heap: &!h Heap, api: &a Api, x: &x [int], op: int, status: int) -> [heap] buffer.Buffer {
+    let f = ix_own_or_default(api, x, tag_form(), op);
     let template = text_of(api, rec(api, f, 4), rec(api, f, 5));
-    let r = item_of(api, op);
+    let r = ix_own_or_default(api, x, tag_item(), op);
     if r >= 0 {
         return template_schema(heap, template, false, status, text_of(api, rec(api, r, 2), rec(api, r, 3)));
     }
@@ -2442,63 +2635,56 @@ fn derive[&h, &s, &t, &i](heap: &!h Heap, w: json.Writer, src: &s [byte], tape: 
 // `"paths": { ... }`: each distinct path of a documented operation once, in the order
 // the paths first appear, with its path parameters and then its operations in the order
 // they were declared.
-fn put_paths[&h, &a, &s](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema) -> [heap] json.Writer {
+fn put_paths[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int]) -> [heap] json.Writer {
     var o = json.put_key(heap, w, "paths");
     o = json.begin_object(heap, o);
-    var i = 0;
-    while i < vec.size(api.recs) {
-        if rec(api, i, 0) == tag_op() {
-            var first = true;
-            var j = 0;
-            while j < i {
-                if rec(api, j, 0) == tag_op() && rec(api, j, 6) == 1 && same_path(api, i, j) {
-                    first = false;
-                }
-                j = j + rec_width();
-            }
-            if rec(api, i, 6) == 1 && first {
+    // the paths already written, by number: a path is written at its first documented operation
+    let written = box_slice(heap, api.ops + 1, false);
+    borrow mut written as &!wb in {
+        let done = contents(wb);
+        var op = 1;
+        while op <= api.ops {
+            let i = op_at(api, op);
+            let g = x[ix_at(x, 2) + op];
+            if rec(api, i, 6) == 1 && !done[g] {
+                done[g] = true;
                 o = put_path_key(heap, o, text_of(api, rec(api, i, 1), rec(api, i, 2)));
                 o = json.begin_object(heap, o);
 
                 // the path's parameters, once each, whichever operation declared them
                 var wrote = 0;
-                var k = 0;
-                while k < vec.size(api.recs) {
-                    if rec(api, k, 0) == tag_param() && rec(api, k, 2) == 0 {
-                        let owner = op_at(api, rec(api, k, 1));
-                        if owner >= 0 && same_path(api, i, owner) && !path_param_seen(api, i, k) {
-                            if wrote == 0 {
-                                o = json.put_key(heap, o, "parameters");
-                                o = json.begin_array(heap, o);
-                            }
-                            o = put_param(heap, o, api, sc, k);
-                            wrote = wrote + 1;
+                var k = x[ix_at(x, 5) + g];
+                while k >= 0 {
+                    if !path_param_seen(api, x, g, k) {
+                        if wrote == 0 {
+                            o = json.put_key(heap, o, "parameters");
+                            o = json.begin_array(heap, o);
                         }
+                        o = put_param(heap, o, api, sc, x, k);
+                        wrote = wrote + 1;
                     }
-                    k = k + rec_width();
+                    k = x[ix_at(x, 6) + k / rec_width()];
                 }
                 if wrote > 0 {
                     o = json.end_array(heap, o);
                 }
 
                 // its operations
-                var m = 0;
-                var m_op = 0;
-                while m < vec.size(api.recs) {
-                    if rec(api, m, 0) == tag_op() {
-                        m_op = m_op + 1;
-                        if rec(api, m, 6) == 1 && same_path(api, i, m) {
-                            o = json.put_key(heap, o, method_key(rec(api, m, 3)));
-                            o = put_operation(heap, o, api, sc, m_op, m);
-                        }
+                var m = x[ix_at(x, 4) + g];
+                while m >= 0 {
+                    let mr = op_at(api, m);
+                    if rec(api, mr, 6) == 1 {
+                        o = json.put_key(heap, o, method_key(rec(api, mr, 3)));
+                        o = put_operation(heap, o, api, sc, x, m, mr);
                     }
-                    m = m + rec_width();
+                    m = x[ix_at(x, 3) + m];
                 }
                 o = json.end_object(heap, o);
             }
+            op = op + 1;
         }
-        i = i + rec_width();
     }
+    unbox_slice(heap, written);
     return json.end_object(heap, o);
 }
 
@@ -2569,7 +2755,14 @@ pub fn openapi[&h, &a, &s, &t, &v](heap: &!h Heap, api: &a Api, sc: &s schema.Sc
         }
         w = json.end_array(heap, w);
     }
-    w = put_paths(heap, w, api, sc);
+    // the index of the declaration (§21), for the paths: built here, in one pass, and dropped when they are written
+    let nodes = ix_nodes(api);
+    let ix = box_slice(heap, ix_size(vec.size(api.recs) / rec_width(), api.ops, nodes), 0 - 1);
+    borrow mut ix as &!xw in {
+        ix_build(heap, api, contents(xw), nodes);
+        w = put_paths(heap, w, api, sc, contents(xw));
+    }
+    unbox_slice(heap, ix);
     w = json.put_key(heap, w, "components");
     w = json.begin_object(heap, w);
     if has_component(api, "Problem") || has_component(api, "Error") {

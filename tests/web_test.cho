@@ -171,6 +171,42 @@ fn test_words_header_parameters_and_plain_text[&h](heap: &!h Heap) -> [heap] int
 }
 
 // A request body that may be left out says `required: false`.
+// The last words declared win (a summary, a description and a parameter's description each declared twice), and paths are told apart
+// by their whole shape: `/f/{n}.json` and `/f/{n}.yaml` differ only in a suffix of the same length, and are two paths; a second
+// operation of the first, declared after the second path, is written under the first (`docs/design.md` §21). Derived by hand.
+fn test_the_last_words_win_and_a_path_is_its_whole_shape[&h](heap: &!h Heap) -> [heap] int {
+    var s = schema.empty(heap);
+    let (s1, key) = schema.new_string(heap, s, 1, 255);
+    let (s2, id) = schema.new_int(heap, s1, 1, 99);
+    var api = web.empty(heap);
+    let (a1, post) = web.operation(heap, api, "POST", "/e", "post");
+    api = web.summary(heap, a1, post, "first");
+    api = web.describe(heap, api, post, "d1");
+    api = web.query_param(heap, api, post, "q", key, false);
+    api = web.describe_param(heap, api, post, "q", "n1");
+    api = web.summary(heap, api, post, "second");
+    api = web.describe(heap, api, post, "d2");
+    api = web.describe_param(heap, api, post, "q", "n2");
+    api = web.respond_empty(heap, api, post, 200, "ok");
+    let (a2, json) = web.operation(heap, api, "GET", "/f/{n}.json", "j");
+    api = web.path_param(heap, a2, json, "n", id);
+    api = web.respond_empty(heap, api, json, 200, "ok");
+    let (a3, yaml) = web.operation(heap, api, "GET", "/f/{n}.yaml", "y");
+    api = web.path_param(heap, a3, yaml, "n", id);
+    api = web.respond_empty(heap, api, yaml, 200, "ok");
+    let (a4, json_post) = web.operation(heap, api, "POST", "/f/{n}.json", "jp");
+    api = web.path_param(heap, a4, json_post, "n", id);
+    api = web.respond_empty(heap, api, json_post, 200, "ok");
+    borrow api as &ar in {
+        borrow s2 as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/e\":{\"post\":{\"operationId\":\"post\",\"summary\":\"second\",\"description\":\"d2\",\"parameters\":[{\"name\":\"q\",\"in\":\"query\",\"required\":false,\"description\":\"n2\",\"schema\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":255}}],\"responses\":{\"200\":{\"description\":\"ok\"}}}},\"/f/{n}.json\":{\"parameters\":[{\"name\":\"n\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":99}}],\"get\":{\"operationId\":\"j\",\"responses\":{\"200\":{\"description\":\"ok\"}}},\"post\":{\"operationId\":\"jp\",\"responses\":{\"200\":{\"description\":\"ok\"}}}},\"/f/{n}.yaml\":{\"parameters\":[{\"name\":\"n\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":99}}],\"get\":{\"operationId\":\"y\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    web.drop(heap, api);
+    schema.drop(heap, s2);
+    return 0;
+}
+
 fn test_an_optional_body[&h](heap: &!h Heap) -> [heap] int {
     let (s, name) = schema.new_string(heap, schema.empty(heap), 1, 8);
     var api = web.empty(heap);
