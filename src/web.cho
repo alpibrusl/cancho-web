@@ -28,13 +28,14 @@ module web;
 //
 // Representation: a router, a text pool (every name, path and description,
 // appended once), and one `Vec[int]` of 8-int records, the first int saying what
-// the record is. Declaring is `O(1)` a call; `openapi` scans the records, which is
-// start-up work on a few dozen of them.
+// the record is. Declaring is `O(1)` a call but for `template_takes`, which compares a new template with every earlier operation's;
+// `openapi` builds an index of the records in one pass and writes from it (`docs/design.md` §21).
 
 import std.buffer;
 import std.bytes;
 import std.http;
 import std.json;
+import std.map;
 import std.route;
 import std.vec;
 import schema;

@@ -548,6 +548,22 @@ this was a different session of the same VM, and the machine drifts between sess
 | 10,000 | (not run) | 8.05 s |
 
 It is **still quadratic** (10,000 operations take 8 s, 2.5 times as many as 4,000 for 7 times the time), and nothing here has an API that large: `cancho-hooks` has 28 operations, the users API 6. The cost is
+
+*(Corrected 2026-12-11: the writer is linear now, `docs/design.md` §21. It builds an index of the records in one pass and writes each
+operation from its own records, and the document is byte for byte what it was. The same `users <port> - <n>`, time to the first answer
+to `GET /health`, median of 5 runs (3 at 10,000), alternated, on an Apple M4 Max (macOS), not the VM above:*
+
+| operations declared | start-up, quadratic writer | start-up, linear writer |
+|---|---:|---:|
+| 200 | 0.009 s | 0.003 s |
+| 1,000 | 0.106 s | 0.016 s |
+| 2,000 | 0.416 s | 0.057 s |
+| 4,000 | 1.670 s | 0.215 s |
+| 10,000 | 10.26 s | 1.32 s |
+
+*What still grows faster than the API is declaring it, not writing the document: `template_takes` compares each new template with
+every earlier operation's. A program that declares 4,000 operations and writes nothing spends about 0.2 s; writing the document then
+adds 3.5 ms (§21.5).)*
 paid once, before the first request is accepted. The filler count is capped at 10,000 for that reason. `docs/design.md` §8 said declaring was `O(1)` and that `openapi` "scans them once"; declaring was, and the second half was not true, and is corrected there.
 
 ## Dispatch: a change measured (2026-10-08)

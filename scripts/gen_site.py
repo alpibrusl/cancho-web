@@ -566,12 +566,12 @@ T_SCALE = table(['requests a second, median of 5', 'GET one user', 'GET a page o
  ['206 operations', '72,588', '63,027', '62,643'],
  ['2,006 operations', '73,532', '61,968', '63,555'],
 ])
-T_START = table(['operations declared', 'start-up before', 'start-up after'], [
- ['200', '0.04 s', '0.01 s'],
- ['1,000', '1.76 s', '0.13 s'],
- ['2,000', '12.77 s', '0.29 s'],
- ['4,000', '102.58 s', '1.11 s'],
- ['10,000', '(not run)', '8.05 s'],
+T_START = table(['operations declared', 'start-up'], [
+ ['200', '0.003 s'],
+ ['1,000', '0.016 s'],
+ ['2,000', '0.057 s'],
+ ['4,000', '0.215 s'],
+ ['10,000', '1.32 s'],
 ])
 
 evidence = head(
@@ -656,9 +656,9 @@ evidence = head(
 ''') + T_SCALE + plain('''
   <p class="note"><strong>No dependence on the size of the API</strong>: every cell is within 3.5% of the six-operation figure, in both directions, inside what this VM moves by (about 5%). That includes the router, which holds all 2,006 routes.</p>
   <h3 style="margin-top:2rem">What does grow: start-up</h3>
-  <p class="sub">Declaring operations was never the cost. Generating the OpenAPI document was: it rescanned every record inside loops that already did, and called a helper that was itself a scan. The helper is now a lookup in the index <code>operation</code> keeps, a one-line change that leaves the document byte-identical.</p>
+  <p class="sub">The OpenAPI document is written from an index of the declaration built in one pass, so writing it takes time in step with the API: 2 ms for 2,000 operations. It is byte for byte what the earlier, quadratic writer wrote. Time from start to the first answer, on an Apple M4 Max:</p>
 ''') + T_START + plain('''
-  <p class="note">It is <strong>still quadratic</strong> (10,000 operations take 8 s). Nothing here is that large (<code>cancho-hooks</code> has 28 operations, the users API 6), and the cost is paid once, before the first request is accepted. It was found only because this benchmark declared a large API; the design had said declaring and generating were linear, and it is corrected there.</p>
+  <p class="note">What still grows faster than the API is declaring it: each new path template is compared with every earlier one, about 0.2 s for 4,000 operations. The cost is paid once, before the first request is accepted.</p>
 </section>
 
 <section id="memory">
