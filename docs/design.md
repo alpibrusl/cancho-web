@@ -1691,3 +1691,55 @@ one before it, and the service's own rule stops a step that makes its checks 10%
   with the table above. Only that page was regenerated: the generator is behind the committed `docs/index.html` (it would drop cookie
   parameters and `OPTIONS`), which is left as it is.
 * **Not run here:** `benches/check.sh` (it needs `sys/epoll.h`, which macOS does not have; CI runs it on Linux).
+
+## 22. One member for a status declared more than once
+
+Status: **built** (designed first; §22.5 says what was built and shown), on the compiler CI pins (cancho `dee12353`).
+
+### 22.1 What is asked for
+
+`cancho-ota` declares the refusals every operation can answer in one place (a 403 for a token of the wrong kind), then each operation's
+own (a 403 because the caller does not organise the trip). Its document has 240 operations, and 121 of them repeat a status: 127
+repeats. A JSON object with a name twice is read as its last member by most parsers, with no error, so the first description is lost
+to any reader but a person. OpenAPI's own validator does not see it: it is given the parsed object.
+
+### 22.2 What there is **[read]**
+
+`put_operation` (`src/openapi.cho`) writes a member of `responses` for each record of an answer, in the order declared, its key the
+status. Nothing asks whether the status was written. No document committed here repeats one, and no test declares one twice.
+
+### 22.3 The design
+
+* **Two answers are the same answer** when they have the same status and the same content: the same kind of record, the same schema
+  node (or the same shared response), and the same header or media type. Only their descriptions may differ.
+* **The same answer is written once,** where it was first declared. Its description is each distinct description in the order declared,
+  joined with `; or `. An empty one adds nothing.
+* **Where nothing is repeated, the document is byte for byte what it was.**
+* It is done when the document is written, walking the operation's own chain of records (§21), so declaring costs nothing more and the
+  writer stays linear in the number of operations.
+* **Not here:** one status with two contents (a 200 that is JSON or a stream). It is still written as two members, as before. One
+  member with both media types is the right form; nothing here or in `cancho-ota` declares one.
+
+### 22.4 Held to (fixed before the code)
+
+* A unit test with its document derived by hand: an answer declared three times, two of them with the same words; another status
+  between them; a problem response declared twice; a stream declared twice; and the same status with another schema, left apart.
+* The documents of the examples and of every other test unchanged.
+* `cancho-ota`'s document: no name twice in any object, 240 operations, the same members otherwise.
+* Mutants of each condition, each caught.
+
+### 22.5 As built, and what was shown
+
+* **In `src/openapi.cho`** (959 to 1,015 lines): `answer_node`, `same_answer`, `answer_seen` and `put_answer_words`, used by
+  `put_operation`. A refusal of an operation with no error form is the shared problem response, as it is written, so one declared
+  beside `respond_problem` is the same answer. No public function changes. The store was republished.
+* **The unit test** `test_a_status_declared_again_is_one_member`, its documents derived by hand, fails on the old writer and passes on
+  this one. The 71 others pass unchanged.
+* **`cancho-ota`'s document** (240 operations, 127 repeats): no name twice in any object, and, compared member by member and in order,
+  the old document with each repeat joined, with no other difference.
+* **Mutants, 12, each caught:** each of the four conditions of `same_answer` dropped, a formless refusal not taken for the problem
+  response, words repeated, words silenced by another status's, empty words joined, the separator missing or before nothing, and a
+  repeat written for a stream and for a response. Two survived the first version of the test, which gained a case for each.
+* **End to end:** `tests/e2e.py` (files), `guarded_e2e.py`, `mounted_e2e.py` and `formed_e2e.py` pass, Schemathesis included; the
+  authority reports of `users`, `guarded`, `mounted` and `formed` are unchanged; `scripts/publish.sh --check` and `cancho fmt --check`
+  pass. The PostgreSQL examples and `benches/check.sh` were left to CI.

@@ -2298,6 +2298,66 @@ fn put_requirement[&h, &a](heap: &!h Heap, w: json.Writer, api: &a Api, at: int,
     return json.end_object(heap, o);
 }
 
+// What an answer is written as, apart from its words (§22): its schema node or shared form, where a refusal of an operation with no form of
+// its own or by default is the shared problem response.
+fn answer_node[&a, &x](api: &a Api, x: &x [int], i: int) -> [] int {
+    let node = rec(api, i, 5);
+    if node == 0 - 5 && ix_own_or_default(api, x, tag_form(), rec(api, i, 1)) < 0 {
+        return 0 - 2;
+    }
+    return node;
+}
+
+// Whether records `i` and `j` of one operation are the same answer but for its words: the same status and the same content (§22).
+fn same_answer[&a, &x](api: &a Api, x: &x [int], i: int, j: int) -> [] bool {
+    return rec(api, i, 0) == rec(api, j, 0) && rec(api, i, 2) == rec(api, j, 2) && answer_node(api, x, i) == answer_node(api, x, j) && bytes.equal(text_of(api, rec(api, i, 6), rec(api, i, 7)), text_of(api, rec(api, j, 6), rec(api, j, 7)));
+}
+
+// Whether the answer `i` of `op` was declared before, so that its first record writes it (§22).
+fn answer_seen[&a, &x](api: &a Api, x: &x [int], op: int, i: int) -> [] bool {
+    var j = ix_first(x, op);
+    while j >= 0 && j != i {
+        if same_answer(api, x, j, i) {
+            return true;
+        }
+        j = ix_next(x, j);
+    }
+    return false;
+}
+
+// The `description` of the answer first declared at `i`: each distinct one of the records that declare it, in order, joined with `; or ` (§22).
+fn put_answer_words[&h, &a, &x](heap: &!h Heap, w: json.Writer, api: &a Api, x: &x [int], i: int) -> [heap] json.Writer {
+    var said = buffer.append(heap, buffer.empty(heap, 64), text_of(api, rec(api, i, 3), rec(api, i, 4)));
+    var size = rec(api, i, 4);
+    var j = ix_next(x, i);
+    while j >= 0 {
+        // the words are read only of an answer: the other records of the chain hold other things there
+        if same_answer(api, x, i, j) {
+            let words = text_of(api, rec(api, j, 3), rec(api, j, 4));
+            var fresh = len(words) > 0;
+            var k = i;
+            while fresh && k != j {
+                fresh = !(same_answer(api, x, i, k) && bytes.equal(text_of(api, rec(api, k, 3), rec(api, k, 4)), words));
+                k = ix_next(x, k);
+            }
+            if fresh {
+                if size > 0 {
+                    said = buffer.append(heap, said, "; or ");
+                }
+                said = buffer.append(heap, said, words);
+                size = size + len(words);
+            }
+        }
+        j = ix_next(x, j);
+    }
+    var o = json.put_key(heap, w, "description");
+    borrow said as &sb in {
+        o = json.put_string(heap, o, buffer.bytes(sb));
+    }
+    buffer.drop(heap, said);
+    return o;
+}
+
 fn put_operation[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc: &s schema.Schema, x: &x [int], op: int, at: int) -> [heap] json.Writer {
     var o = json.begin_object(heap, w);
     o = json.put_key(heap, o, "operationId");
@@ -2368,15 +2428,14 @@ fn put_operation[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc
     o = json.begin_object(heap, o);
     i = ix_first(x, op);
     while i >= 0 {
-        if rec(api, i, 0) == tag_stream() && rec(api, i, 1) == op {
+        if rec(api, i, 0) == tag_stream() && rec(api, i, 1) == op && !answer_seen(api, x, op, i) {
             var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
             borrow status as &sb in {
                 o = json.put_key(heap, o, buffer.bytes(sb));
             }
             buffer.drop(heap, status);
             o = json.begin_object(heap, o);
-            o = json.put_key(heap, o, "description");
-            o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+            o = put_answer_words(heap, o, api, x, i);
             o = json.put_key(heap, o, "content");
             o = json.begin_object(heap, o);
             o = json.put_key(heap, o, text_of(api, rec(api, i, 6), rec(api, i, 7)));
@@ -2388,20 +2447,19 @@ fn put_operation[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc
             o = json.end_object(heap, o);
             o = json.end_object(heap, o);
         }
-        if rec(api, i, 0) == tag_resp() && rec(api, i, 1) == op {
+        if rec(api, i, 0) == tag_resp() && rec(api, i, 1) == op && !answer_seen(api, x, op, i) {
             var status = buffer.push_nat(heap, buffer.empty(heap, 8), rec(api, i, 2));
             borrow status as &sb in {
                 o = json.put_key(heap, o, buffer.bytes(sb));
             }
             buffer.drop(heap, status);
             o = json.begin_object(heap, o);
-            let node = rec(api, i, 5);
-            if node == 0 - 2 || node == 0 - 5 && ix_own_or_default(api, x, tag_form(), op) < 0 {
+            let node = answer_node(api, x, i);
+            if node == 0 - 2 {
                 o = json.put_key(heap, o, "$ref");
                 o = json.put_string(heap, o, "#/components/responses/Problem");
             } else if node == 0 - 5 {
-                o = json.put_key(heap, o, "description");
-                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+                o = put_answer_words(heap, o, api, x, i);
                 let f = ix_own_or_default(api, x, tag_form(), op);
                 o = json.put_key(heap, o, "content");
                 o = json.begin_object(heap, o);
@@ -2418,11 +2476,9 @@ fn put_operation[&h, &a, &s, &x](heap: &!h Heap, w: json.Writer, api: &a Api, sc
             } else if node == 0 - 3 {
                 o = json.put_key(heap, o, "$ref");
                 o = json.put_string(heap, o, "#/components/responses/Error");
-                o = json.put_key(heap, o, "description");
-                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+                o = put_answer_words(heap, o, api, x, i);
             } else {
-                o = json.put_key(heap, o, "description");
-                o = json.put_string(heap, o, text_of(api, rec(api, i, 3), rec(api, i, 4)));
+                o = put_answer_words(heap, o, api, x, i);
                 if rec(api, i, 7) > 0 {
                     o = json.put_key(heap, o, "headers");
                     o = json.begin_object(heap, o);
