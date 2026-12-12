@@ -1880,3 +1880,53 @@ fn test_a_refusal_is_documented_in_the_form_of_its_operation[&h](heap: &!h Heap)
     schema.drop(heap, s);
     return 0;
 }
+
+// A status declared more than once with the same content is one member of `responses` (`docs/design.md` §22), at its first place, with each
+// distinct description in order; another status between them stays where it is. The shared problem response and a stream the same, and a
+// refusal with no form is that problem response. With another schema, header or media type it is another answer, and is left apart.
+fn test_a_status_declared_again_is_one_member[&h](heap: &!h Heap) -> [heap] int {
+    let (s1, flag) = schema.new_bool(heap, schema.empty(heap));
+    let (s, name) = schema.new_string(heap, s1, 1, 8);
+    var api = web.empty(heap);
+    let (a1, op) = web.operation(heap, api, "GET", "/a", "a");
+    api = web.respond(heap, a1, op, 403, "one", flag);
+    api = web.respond_empty(heap, api, op, 404, "gone");
+    api = web.respond(heap, api, op, 403, "two", flag);
+    api = web.respond(heap, api, op, 403, "one", flag);
+    api = web.respond(heap, api, op, 403, "", flag);
+    api = web.respond(heap, api, op, 403, "gone", flag);
+    api = web.respond_problem(heap, api, op, 422);
+    api = web.respond_refusal(heap, api, op, 422, "unsaid");
+    let (a2, b) = web.operation(heap, api, "GET", "/b", "b");
+    api = web.respond_stream(heap, a2, b, 200, "lines", "application/x-ndjson", flag);
+    api = web.respond_stream(heap, api, b, 200, "until it ends", "application/x-ndjson", flag);
+    api = web.respond(heap, api, b, 403, "", flag);
+    api = web.respond(heap, api, b, 403, "late", flag);
+    api = web.component(heap, api, "Problem", name);
+    borrow api as &ar in {
+        borrow s as &sr in {
+            document_is(heap, ar, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/a\":{\"get\":{\"operationId\":\"a\",\"responses\":{\"403\":{\"description\":\"one; or two; or gone\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}},\"404\":{\"description\":\"gone\"},\"422\":{\"$ref\":\"#/components/responses/Problem\"}}}},\"/b\":{\"get\":{\"operationId\":\"b\",\"responses\":{\"200\":{\"description\":\"lines; or until it ends\",\"content\":{\"application/x-ndjson\":{\"schema\":{\"type\":\"boolean\"}}}},\"403\":{\"description\":\"late\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"responses\":{\"Problem\":{\"description\":\"a problem\",\"content\":{\"application/problem+json\":{\"schema\":{\"$ref\":\"#/components/schemas/Problem\"}}}}},\"schemas\":{\"Problem\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}}}}");
+        }
+    }
+    web.drop(heap, api);
+    // what is not the same answer: another schema, another header, another media type
+    var other = web.empty(heap);
+    let (o1, c) = web.operation(heap, other, "GET", "/c", "c");
+    other = web.respond(heap, o1, c, 200, "a flag", flag);
+    other = web.respond(heap, other, c, 200, "a name", name);
+    other = web.respond_empty(heap, other, c, 301, "there");
+    other = web.response_header(heap, other, c, "Location");
+    other = web.respond_empty(heap, other, c, 301, "somewhere");
+    other = web.respond_stream(heap, other, c, 202, "x", "a/x", flag);
+    other = web.respond_stream(heap, other, c, 202, "y", "a/y", flag);
+    other = web.respond(heap, other, c, 202, "z", flag);
+    other = web.response_header(heap, other, c, "a/y");
+    borrow other as &or in {
+        borrow s as &sr in {
+            document_is(heap, or, sr, "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"T\",\"version\":\"1\"},\"paths\":{\"/c\":{\"get\":{\"operationId\":\"c\",\"responses\":{\"200\":{\"description\":\"a flag\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}},\"200\":{\"description\":\"a name\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}}}},\"301\":{\"description\":\"there\",\"headers\":{\"Location\":{\"schema\":{\"type\":\"string\"}}}},\"301\":{\"description\":\"somewhere\"},\"202\":{\"description\":\"x\",\"content\":{\"a/x\":{\"schema\":{\"type\":\"boolean\"}}}},\"202\":{\"description\":\"y\",\"content\":{\"a/y\":{\"schema\":{\"type\":\"boolean\"}}}},\"202\":{\"description\":\"z\",\"headers\":{\"a/y\":{\"schema\":{\"type\":\"string\"}}},\"content\":{\"application/json\":{\"schema\":{\"type\":\"boolean\"}}}}}}}},\"components\":{\"schemas\":{}}}");
+        }
+    }
+    web.drop(heap, other);
+    schema.drop(heap, s);
+    return 0;
+}
